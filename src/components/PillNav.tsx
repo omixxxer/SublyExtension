@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { gsap } from 'gsap'
 import { logger } from '../lib/logger'
@@ -25,7 +25,8 @@ export type PillNavProps = {
   pillColor?: string
   hoveredPillTextColor?: string
   pillTextColor?: string
-  onMobileMenuClick?: () => void
+  navLabel?: string
+  menuLabel?: string
   initialLoadAnimation?: boolean
 }
 
@@ -40,7 +41,8 @@ export default function PillNav({
   pillColor = '#060010',
   hoveredPillTextColor = '#060010',
   pillTextColor,
-  onMobileMenuClick,
+  navLabel = 'Primary',
+  menuLabel = 'Menu',
   initialLoadAnimation = true,
 }: PillNavProps) {
   const resolvedPillTextColor = pillTextColor ?? baseColor
@@ -52,8 +54,9 @@ export default function PillNav({
 
   const logoImgRef = useRef<HTMLImageElement | null>(null)
   const logoTweenRef = useRef<gsap.core.Tween | null>(null)
+  const containerRef = useRef<HTMLDivElement | null>(null)
   const hamburgerRef = useRef<HTMLButtonElement | null>(null)
-  const mobileMenuRef = useRef<HTMLDivElement | null>(null)
+  const menuId = useId()
   const navItemsRef = useRef<HTMLDivElement | null>(null)
   const logoRef = useRef<HTMLAnchorElement | null>(null)
 
@@ -122,11 +125,6 @@ export default function PillNav({
       })
     }
 
-    const menu = mobileMenuRef.current
-    if (menu) {
-      gsap.set(menu, { visibility: 'hidden', opacity: 0, scaleY: 1 })
-    }
-
     if (initialLoadAnimation) {
       const logoEl = logoRef.current
       const navItemsEl = navItemsRef.current
@@ -158,13 +156,25 @@ export default function PillNav({
     }
   }, [safeItems, ease, initialLoadAnimation])
 
+  useEffect(() => setIsMobileMenuOpen(false), [activeHref])
+
   useEffect(() => {
     if (!isMobileMenuOpen) return
-    // close menu on navigation (activeHref changes)
-    setIsMobileMenuOpen(false)
-    const menu = mobileMenuRef.current
-    if (menu) gsap.set(menu, { visibility: 'hidden', opacity: 0 })
-  }, [activeHref])
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      setIsMobileMenuOpen(false)
+      hamburgerRef.current?.focus()
+    }
+    const onPointerDown = (e: PointerEvent) => {
+      if (!containerRef.current?.contains(e.target as Node)) setIsMobileMenuOpen(false)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('pointerdown', onPointerDown)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('pointerdown', onPointerDown)
+    }
+  }, [isMobileMenuOpen])
 
   const handleEnter = (i: number) => {
     const tl = tlRefs.current[i]
@@ -201,59 +211,6 @@ export default function PillNav({
     })
   }
 
-  const toggleMobileMenu = () => {
-    const newState = !isMobileMenuOpen
-    setIsMobileMenuOpen(newState)
-
-    const hamburger = hamburgerRef.current
-    const menu = mobileMenuRef.current
-
-    if (hamburger) {
-      const lines = hamburger.querySelectorAll<HTMLElement>('.hamburger-line')
-      if (lines.length >= 2) {
-        if (newState) {
-          gsap.to(lines[0], { rotation: 45, y: 3, duration: 0.3, ease })
-          gsap.to(lines[1], { rotation: -45, y: -3, duration: 0.3, ease })
-        } else {
-          gsap.to(lines[0], { rotation: 0, y: 0, duration: 0.3, ease })
-          gsap.to(lines[1], { rotation: 0, y: 0, duration: 0.3, ease })
-        }
-      }
-    }
-
-    if (menu) {
-      if (newState) {
-        gsap.set(menu, { visibility: 'visible' })
-        gsap.fromTo(
-          menu,
-          { opacity: 0, y: 10, scaleY: 1 },
-          {
-            opacity: 1,
-            y: 0,
-            scaleY: 1,
-            duration: 0.3,
-            ease,
-            transformOrigin: 'top center',
-          },
-        )
-      } else {
-        gsap.to(menu, {
-          opacity: 0,
-          y: 10,
-          scaleY: 1,
-          duration: 0.2,
-          ease,
-          transformOrigin: 'top center',
-          onComplete: () => {
-            gsap.set(menu, { visibility: 'hidden' })
-          },
-        })
-      }
-    }
-
-    onMobileMenuClick?.()
-  }
-
   const isExternalLink = (href: string) =>
     href.startsWith('http://') ||
     href.startsWith('https://') ||
@@ -274,8 +231,8 @@ export default function PillNav({
   const homeHref = safeItems[0]?.href || '/'
 
   return (
-    <div className="pill-nav-container">
-      <nav className={`pill-nav ${className}`.trim()} aria-label="Primary" style={cssVars}>
+    <div className="pill-nav-container" ref={containerRef}>
+      <nav className={`pill-nav ${className}`.trim()} aria-label={navLabel} style={cssVars}>
         {isRouterLink(homeHref) ? (
           <Link
             className="pill-logo"
@@ -361,8 +318,10 @@ export default function PillNav({
 
         <button
           className="mobile-menu-button mobile-only"
-          onClick={toggleMobileMenu}
-          aria-label="Toggle menu"
+          onClick={() => setIsMobileMenuOpen(open => !open)}
+          aria-label={menuLabel}
+          aria-expanded={isMobileMenuOpen}
+          aria-controls={menuId}
           ref={hamburgerRef}
           type="button"
         >
@@ -371,7 +330,11 @@ export default function PillNav({
         </button>
       </nav>
 
-      <div className="mobile-menu-popover mobile-only" ref={mobileMenuRef} style={cssVars}>
+      <div
+        id={menuId}
+        className={`mobile-menu-popover mobile-only${isMobileMenuOpen ? ' is-open' : ''}`}
+        style={cssVars}
+      >
         <ul className="mobile-menu-list">
           {safeItems.map((item, i) => (
             <li key={item.href || `mobile-item-${i}`}>

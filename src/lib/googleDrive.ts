@@ -33,12 +33,22 @@ class DriveApiError extends Error {
   }
 }
 
-/**
- * Check if a status code indicates an authentication/authorization failure.
- * 401 = Unauthorized (token expired), 403 = Forbidden (insufficient scopes).
- */
-function shouldPurgeToken(status: number | undefined): boolean {
-  return status === 401 || status === 403
+/** Drive already holds a backup that this device isn't linked to; saving would destroy it. */
+export class DriveBackupExistsError extends Error {
+  constructor(public modifiedTime?: string) {
+    super('Another backup already exists in Drive')
+    this.name = 'DriveBackupExistsError'
+  }
+}
+
+/** 401 = expired token, 403 = missing permission. Drive also uses 403 for its usage limits. */
+function isAuthFailure(e: unknown): e is DriveApiError {
+  if (!(e instanceof DriveApiError)) return false
+  return e.status === 401 || (e.status === 403 && !/rateLimitExceeded|quotaExceeded|dailyLimitExceeded/i.test(e.body ?? ''))
+}
+
+function isMissing(e: unknown): boolean {
+  return e instanceof DriveApiError && e.status === 404
 }
 
 async function getDriveAuthToken(interactive: boolean): Promise<string> {
@@ -117,7 +127,8 @@ async function findBackupFileId(token: string, name: string): Promise<DriveBacku
   const url = new URL('https://www.googleapis.com/drive/v3/files')
   url.searchParams.set('spaces', 'appDataFolder')
   url.searchParams.set('q', q)
-  url.searchParams.set('pageSize', '5')
+  url.searchParams.set('orderBy', 'modifiedTime desc')
+  url.searchParams.set('pageSize', '1')
   url.searchParams.set('fields', 'files(id,name,modifiedTime)')
 
   const list = await driveApiRequest<DriveFilesListResponse>({
@@ -162,92 +173,80 @@ async function uploadBackupFile(token: string, fileId: string, json: string): Pr
   return { fileId: parsed.id || fileId, modifiedTime: parsed.modifiedTime }
 }
 
-async function downloadBackupFile(token: string, fileId: string): Promise<{ jsonText: string }> {
+async function downloadBackupFile(token: string, fileId: string): Promise<string> {
   const url = new URL(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}`)
   url.searchParams.set('alt', 'media')
   const res = await driveMediaRequest({ token, method: 'GET', url: url.toString() })
-  return { jsonText: res.text }
+  return res.text
 }
+
+/** Runs a task with a token, dropping the token only when Google rejected it. */
+async function withDriveToken<T>(interactive: boolean, task: (token: string) => Promise<T>): Promise<T> {
+  const token = await getDriveAuthToken(interactive)
+  try {
+    return await task(token)
+  } catch (e) {
+    if (!isAuthFailure(e)) throw e
+    await removeCachedToken(token)
+    const phrase = e.status === 401 ? 'Your Google authorization has expired.' : 'Google Drive access denied.'
+    throw new Error(`${phrase} Reconnect in Settings.`)
+  }
+}
+
+let saveQueue: Promise<unknown> = Promise.resolve()
 
 /**
  * Save the app state JSON into Drive appDataFolder (create or update).
+ * Saves run one at a time and `getJson` is read when its turn comes, so an older copy
+ * can't land on top of a newer one.
+ * Throws DriveBackupExistsError instead of replacing a backup this device isn't linked to,
+ * unless `overwrite` is set.
  */
-export async function driveSaveAppStateJson(args: {
-  json: string
+export function driveSaveAppStateJson(args: {
+  getJson: () => string
   fileId?: string
-  fileName?: string
   interactive?: boolean
+  overwrite?: boolean
 }): Promise<DriveBackupResult> {
-  const interactive = args.interactive ?? true
-  const name = String(args.fileName || DEFAULT_BACKUP_NAME).trim() || DEFAULT_BACKUP_NAME
-
-  let token: string | undefined
-  try {
-    token = await getDriveAuthToken(interactive)
-
-    let fileId = args.fileId
-    let modifiedTime: string | undefined
-
-    if (!fileId) {
-      const found = await findBackupFileId(token, name)
-      if (found) {
-        fileId = found.fileId
-        modifiedTime = found.modifiedTime
+  const save = () => withDriveToken(args.interactive ?? true, async (token) => {
+    if (args.fileId) {
+      try {
+        return await uploadBackupFile(token, args.fileId, args.getJson())
+      } catch (e) {
+        // The linked file is gone (e.g. the app data was cleared in Drive): start again.
+        if (!isMissing(e)) throw e
       }
     }
 
-    if (!fileId) {
-      const created = await createBackupFile(token, name)
-      fileId = created.fileId
-    }
+    const found = await findBackupFileId(token, DEFAULT_BACKUP_NAME)
+    if (found && !args.overwrite) throw new DriveBackupExistsError(found.modifiedTime)
+    const { fileId } = found ?? await createBackupFile(token, DEFAULT_BACKUP_NAME)
+    return await uploadBackupFile(token, fileId, args.getJson())
+  })
 
-    const uploaded = await uploadBackupFile(token, fileId, args.json)
-    return { fileId: uploaded.fileId, modifiedTime: uploaded.modifiedTime ?? modifiedTime }
-  } catch (e) {
-    if (token && e instanceof DriveApiError && shouldPurgeToken(e.status)) {
-      await removeCachedToken(token)
-      const phrase = e.status === 401 ? 'Your Google authorization has expired.' : 'Google Drive access denied.'
-      throw new Error(`${phrase} Reconnect in Settings.`)
-    }
-    if (token) await removeCachedToken(token)
-    throw e
-  }
+  const run = saveQueue.then(save)
+  saveQueue = run.catch(() => undefined)
+  return run
 }
 
 /**
- * Load the app state JSON from Drive appDataFolder (by id or filename).
+ * Load the app state JSON from Drive appDataFolder: the linked file, or the latest backup.
  */
 export async function driveLoadAppStateJson(args: {
   fileId?: string
-  fileName?: string
   interactive?: boolean
 }): Promise<{ fileId: string; modifiedTime?: string; jsonText: string }> {
-  const interactive = args.interactive ?? true
-  const name = String(args.fileName || DEFAULT_BACKUP_NAME).trim() || DEFAULT_BACKUP_NAME
-
-  let token: string | undefined
-  try {
-    token = await getDriveAuthToken(interactive)
-
-    let fileId = args.fileId
-    let modifiedTime: string | undefined
-
-    if (!fileId) {
-      const found = await findBackupFileId(token, name)
-      if (!found) throw new Error('No backup file found in Drive app data.')
-      fileId = found.fileId
-      modifiedTime = found.modifiedTime
+  return await withDriveToken(args.interactive ?? true, async (token) => {
+    if (args.fileId) {
+      try {
+        return { fileId: args.fileId, jsonText: await downloadBackupFile(token, args.fileId) }
+      } catch (e) {
+        if (!isMissing(e)) throw e
+      }
     }
 
-    const { jsonText } = await downloadBackupFile(token, fileId)
-    return { fileId, modifiedTime, jsonText }
-  } catch (e) {
-    if (token && e instanceof DriveApiError && shouldPurgeToken(e.status)) {
-      await removeCachedToken(token)
-      const phrase = e.status === 401 ? 'Your Google authorization has expired.' : 'Google Drive access denied.'
-      throw new Error(`${phrase} Reconnect in Settings.`)
-    }
-    if (token) await removeCachedToken(token)
-    throw e
-  }
+    const found = await findBackupFileId(token, DEFAULT_BACKUP_NAME)
+    if (!found) throw new Error('No backup file found')
+    return { ...found, jsonText: await downloadBackupFile(token, found.fileId) }
+  })
 }

@@ -1,5 +1,5 @@
 import { getAuthToken, isExtension } from './chromeAuth'
-import type { Period } from './types'
+import { formatYmdLocal } from './renewals'
 
 /**
  * Custom error for Google Calendar API responses.
@@ -16,75 +16,11 @@ export class CalendarApiError extends Error {
   }
 }
 
-type CalendarEventDraft = {
-  title: string
-  details?: string
-  startDate: Date
-  allDay?: boolean
-  recurrence?: {
-    period: Period
-  }
-}
-
 export type GoogleCalendarEventLink = {
   calendarId: string
   eventId: string
   syncedAt: string
   lastError?: string
-}
-
-function pad2(n: number) {
-  return String(n).padStart(2, '0')
-}
-
-function formatDateYYYYMMDDLocal(date: Date) {
-  const y = date.getFullYear()
-  const m = pad2(date.getMonth() + 1)
-  const d = pad2(date.getDate())
-  return `${y}${m}${d}`
-}
-
-export function formatDateYMDLocal(date: Date) {
-  const y = date.getFullYear()
-  const m = pad2(date.getMonth() + 1)
-  const d = pad2(date.getDate())
-  return `${y}-${m}-${d}`
-}
-
-function buildRRule(period: Period): string {
-  switch (period) {
-    case 'monthly':
-      return 'RRULE:FREQ=MONTHLY'
-    case 'quarterly':
-      return 'RRULE:FREQ=MONTHLY;INTERVAL=3'
-    case 'semiannual':
-      return 'RRULE:FREQ=MONTHLY;INTERVAL=6'
-    case 'annual':
-      return 'RRULE:FREQ=YEARLY'
-  }
-}
-
-export function buildGoogleCalendarEventEditUrl(draft: CalendarEventDraft): string {
-  const base = 'https://calendar.google.com/calendar/u/0/r/eventedit'
-
-  const params = new URLSearchParams()
-  params.set('text', draft.title)
-  if (draft.details) params.set('details', draft.details)
-
-  const allDay = draft.allDay ?? true
-
-  if (allDay) {
-    const start = new Date(draft.startDate)
-    const end = new Date(start)
-    end.setDate(end.getDate() + 1)
-    params.set('dates', `${formatDateYYYYMMDDLocal(start)}/${formatDateYYYYMMDDLocal(end)}`)
-  }
-
-  if (draft.recurrence) {
-    params.set('recur', buildRRule(draft.recurrence.period))
-  }
-
-  return `${base}?${params.toString()}`
 }
 
 async function getCalendarAuthToken(interactive: boolean): Promise<string> {
@@ -137,21 +73,27 @@ function shouldPurgeToken(status: number | undefined): boolean {
   return status === 401 || status === 403
 }
 
+/** True when the calendar or event no longer exists (404), or was already deleted (410). */
+export function isMissingError(e: unknown): boolean {
+  const status = getHttpStatus(e)
+  return status === 404 || status === 410
+}
+
 export type UpsertRecurringAllDayEventInput = {
   calendarId?: string
   eventId?: string
+  // Subscription id stored in the event, so it can be found again if its link is lost.
+  sublyId?: string
   summary: string
   description?: string
   startDateYmd: string // YYYY-MM-DD (local)
-  period: Period
+  recurrence: string // RRULE line; must include startDateYmd
   // Minutes before event start (all-day event start is local midnight).
   // When provided, Subly sets a popup reminder override for the event.
   reminderMinutes?: number
   reminderMethod?: 'popup' | 'email'
   token?: string
   interactive?: boolean
-  // If true, don't auto-create a missing event when a PATCH returns 404; rethrow instead.
-  throwOnMissingEvent?: boolean
 }
 
 function clampReminderMinutes(v: number): number {
@@ -166,7 +108,8 @@ function clampReminderMinutes(v: number): number {
 
 /**
  * Create or update a recurring all-day event for a subscription.
- * Uses PATCH when `eventId` exists; falls back to create when missing or deleted.
+ * Uses PATCH when `eventId` exists; creates a new event only when that one is gone.
+ * Any other failure is thrown, because creating then would leave a duplicate.
  */
 export async function upsertRecurringAllDayEvent(input: UpsertRecurringAllDayEventInput): Promise<GoogleCalendarEventLink> {
   const calendarId = input.calendarId ?? 'primary'
@@ -187,8 +130,9 @@ export async function upsertRecurringAllDayEvent(input: UpsertRecurringAllDayEve
     summary: input.summary,
     description: input.description,
     start: { date: input.startDateYmd },
-    end: { date: formatDateYMDLocal(end) },
-    recurrence: [buildRRule(input.period)],
+    end: { date: formatYmdLocal(end) },
+    recurrence: [input.recurrence],
+    ...(input.sublyId ? { extendedProperties: { private: { sublyId: input.sublyId } } } : {}),
     ...(reminderMinutes === undefined
       ? {}
       : {
@@ -201,49 +145,18 @@ export async function upsertRecurringAllDayEvent(input: UpsertRecurringAllDayEve
   try {
     if (input.eventId) {
       try {
-        const updated = await calendarApiRequest<{ id: string }>({
+        const updated = await calendarApiRequest<{ id: string; status?: string }>({
           token,
           method: 'PATCH',
           path: `/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(input.eventId)}`,
           body,
         })
-
-        // Extra verification: some edge cases may not return 404 on PATCH even if
-        // the event is effectively gone. Do a GET to ensure the event exists and
-        // has the expected start date; if the GET returns 404, fall through to create.
-        try {
-          const fetched = await calendarApiRequest<any>({
-            token,
-            method: 'GET',
-            path: `/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(updated.id)}`,
-          })
-          // Basic sanity check: ensure start.date matches requested start date.
-          if (fetched && fetched.start && fetched.start.date && String(fetched.start.date) === input.startDateYmd) {
-            return { calendarId, eventId: updated.id, syncedAt: new Date().toISOString() }
-          }
-          // If start date doesn't match, proceed to recreate to ensure correct instance.
-          console.debug && console.debug('upsertRecurringAllDayEvent: PATCH returned but event content differed; recreating', calendarId, input.eventId)
-        } catch (getErr) {
-          const getStatus = getHttpStatus(getErr)
-          if (getStatus === 404) {
-            // Event truly missing; if caller requested to throw, do so.
-            if (input.throwOnMissingEvent) throw getErr
-            // Otherwise continue to create below.
-          } else if (shouldPurgeToken(getStatus)) {
-            await removeCachedToken(token)
-            throw getErr
-          } else {
-            // Non-404 GET error: rethrow to let upper layers decide.
-            throw getErr
-          }
+        // Google can still accept changes to a deleted event; it reports it as cancelled.
+        if (updated.status !== 'cancelled') {
+          return { calendarId, eventId: updated.id, syncedAt: new Date().toISOString() }
         }
       } catch (e) {
-        // If the event was deleted or the ID is stale, either recreate it or
-        // propagate the 404 to caller depending on `throwOnMissingEvent`.
-        const status = getHttpStatus(e)
-        if (status === 404 && input.throwOnMissingEvent) throw e
-        if (status !== 404) throw e
-        // Otherwise continue to create a new event below.
+        if (!isMissingError(e)) throw e
       }
     }
 
@@ -264,7 +177,7 @@ export async function upsertRecurringAllDayEvent(input: UpsertRecurringAllDayEve
 }
 
 /**
- * Delete a Calendar event by id. Treats 404 as success.
+ * Delete a Calendar event by id. Treats an already deleted event as success.
  */
 export async function deleteCalendarEvent(args: { calendarId?: string; eventId: string; token?: string; interactive?: boolean }): Promise<void> {
   const calendarId = args.calendarId ?? 'primary'
@@ -278,11 +191,56 @@ export async function deleteCalendarEvent(args: { calendarId?: string; eventId: 
     })
   } catch (e) {
     const status = getHttpStatus(e)
-    // If it's already gone, treat as success.
-    if (status === 404) return
+    if (isMissingError(e)) return
     if (shouldPurgeToken(status)) {
       await removeCachedToken(token)
     }
+    throw e
+  }
+}
+
+export type CalendarEventSummary = {
+  id: string
+  summary?: string
+  sublyId?: string
+}
+
+type EventsListResponse = {
+  nextPageToken?: string
+  items?: Array<{
+    id: string
+    status?: string
+    summary?: string
+    recurringEventId?: string
+    extendedProperties?: { private?: { sublyId?: string } }
+  }>
+}
+
+/** List the (recurring) events of a calendar, without their individual occurrences. */
+export async function listCalendarEvents(args: { calendarId: string; token: string }): Promise<CalendarEventSummary[]> {
+  const events: CalendarEventSummary[] = []
+  let pageToken: string | undefined
+  try {
+    do {
+      const params = new URLSearchParams({
+        maxResults: '2500',
+        fields: 'nextPageToken,items(id,status,summary,recurringEventId,extendedProperties/private)',
+      })
+      if (pageToken) params.set('pageToken', pageToken)
+      const page = await calendarApiRequest<EventsListResponse>({
+        token: args.token,
+        method: 'GET',
+        path: `/calendars/${encodeURIComponent(args.calendarId)}/events?${params.toString()}`,
+      })
+      for (const e of page.items ?? []) {
+        if (e.status === 'cancelled' || e.recurringEventId) continue
+        events.push({ id: e.id, summary: e.summary, sublyId: e.extendedProperties?.private?.sublyId })
+      }
+      pageToken = page.nextPageToken
+    } while (pageToken)
+    return events
+  } catch (e) {
+    if (shouldPurgeToken(getHttpStatus(e))) await removeCachedToken(args.token)
     throw e
   }
 }

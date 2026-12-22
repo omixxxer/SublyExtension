@@ -1,81 +1,82 @@
 # Privacy Policy (Subly)
 
-Last updated: 2026-01-18
+Last updated: 2026-12-22
 
 ## Summary
 
-Subly is a Chrome extension that helps you manage subscription reminders in a Side Panel while using Google Calendar.
+Subly is a Chrome extension that helps you keep track of your subscriptions in a Side Panel.
 
-Subly stores your subscriptions locally on your device. If you enable Google integrations, Subly uses Google OAuth to:
+Your subscriptions are stored on your device. Subly has no server of its own, no analytics and no advertising, and the developer never receives your data.
 
-- Create, update, and delete calendar events in your Google Calendar.
-- Save and load a backup JSON file in your Google Drive **appDataFolder** (a hidden, app-specific folder).
+If you authorize it, Subly uses your Google account to:
 
-## Data Subly Stores
+- Create, update and delete renewal events in a dedicated Google Calendar.
+- Save and load a backup file in your Google Drive **appDataFolder** (a hidden, app-specific folder).
 
-### Locally (on your device)
+## Data Subly stores
 
-Subly stores an app state object that includes:
+### On your device
 
-- Your subscriptions (name, price, currency, period, start date, optional category)
-- Optional Google Calendar linkage metadata for each subscription (calendarId, eventId, sync timestamps, last error)
-- App settings (language, currency display, calendar sync preferences, Drive backup metadata, etc.)
+- Your subscriptions: name, price, currency, period, start date, and optionally categories and reminder.
+- For synced subscriptions: calendar and event identifiers, time of the last sync, and last error.
+- App settings: language, currency, sync and reminder preferences, and the identifier and date of your Drive backup.
+- The latest exchange rates, so they are not requested again each time.
 
-This is stored using `chrome.storage.local` when running as an extension.
+Subscriptions and settings are kept in `chrome.storage.local`. Exchange rates are kept in the extension's `localStorage`.
 
 ### In Google Drive (optional)
 
-If you use the Drive backup feature, Subly saves a JSON file (default name: `subly-state.json`) to your Drive **appDataFolder**.
+When you choose "Save backup", Subly saves a JSON file (`subly-state.json`) with your subscriptions and settings in your Drive appDataFolder.
 
-- This file is not visible in your main Drive folders.
-- Subly only reads/writes this app-specific file.
+- After the first backup, Subly updates it automatically when you add, edit or delete a subscription.
+- The file is not visible among your other Drive files, and Subly cannot see those.
 
 ### In Google Calendar (optional)
 
-If you use Calendar sync, Subly creates/updates/deletes recurring all-day events that represent your subscription renewals.
+Subly creates a calendar named "Subly Subscriptions" and adds a recurring all-day event for each subscription. Each event contains:
 
-Those events may include:
+- A title with the subscription name.
+- A description with the amount, billing period and, if set, categories.
+- Your reminder preference and an internal Subly identifier.
 
-- Event title (subscription name + "Renewal")
-- Event description (amount, currency, billing period, and optionally category)
+Subly syncs when you ask it to, or whenever you save a subscription if you turn on automatic sync in Settings. Automatic sync is off by default on new installations; if you used an earlier version, it keeps the setting you had, which was on unless you turned it off. Google asks for your permission the first time. If you decline, nothing is sent to Google.
 
-Depending on your settings, Subly may create a dedicated calendar (e.g., "Subly Subscriptions") or use your primary calendar.
+Google's permission covers all your calendars. Subly uses it only to:
 
-## Data Sharing
+- Read the list of your calendars, to find its own.
+- Read, create, update and delete events in its own calendar.
+- Update or delete events that earlier versions of Subly created in another calendar.
 
-Subly does not sell your data.
+Subly does not read your other events.
 
-Subly does not send your subscriptions to any third-party servers owned by the developer.
+## Data sharing
 
-Subly may call third-party exchange rate APIs to fetch currency conversion rates (for charts/totals). These requests are made directly from your device to the exchange rate provider(s) and may contain:
+Subly does not sell your data or share it with anyone. Data is sent only to Google, as described above, and to the exchange rate service.
 
-- The selected base currency (e.g., `USD`)
-- No personally identifying information
+To convert currencies, Subly requests rates from `open.er-api.com`. The request contains only your base currency (for example, `USD`). As with any web request, the service can see your IP address.
 
-The exchange rate providers currently used include:
-
-- `open.er-api.com`
-- `api.exchangerate.host`
+Subly's use of information received from Google APIs adheres to the [Google API Services User Data Policy](https://developers.google.com/terms/api-services-user-data-policy), including the Limited Use requirements.
 
 ## Permissions
 
-Subly requests the following Chrome permissions:
+- `storage`: save your subscriptions and settings on your device.
+- `sidePanel`: show Subly in the Chrome Side Panel.
+- `identity`: ask Google for access when you use Calendar or Drive.
+- `calendar.google.com`: show the button that opens Subly, and refresh the page after a sync. Before refreshing, Subly checks whether you are editing an event.
+- `www.googleapis.com`: use the Google Calendar and Google Drive APIs.
+- `oauth2.googleapis.com`: revoke access when you disconnect Google.
+- `open.er-api.com`: get exchange rates.
 
-- `storage`: to save your subscriptions and settings locally
-- `sidePanel`: to render the UI in the Chrome Side Panel
-- `identity`: to perform Google OAuth when you enable Google integrations
+## Your choices
 
-Subly also requests host permissions to reach:
+In Settings you can:
 
-- `calendar.google.com` (to show an open-panel button on Google Calendar, optional)
-- `www.googleapis.com` endpoints for Google Calendar and Google Drive APIs
-- Exchange rate providers used for currency conversion
+- Turn automatic Calendar sync on or off, and hide the button in Google Calendar.
+- Delete the dedicated calendar with all its events.
+- Disconnect Google. Existing events and your Drive backup are kept.
+- Delete the data on your device. Your Google Calendar events and Drive backup are kept.
 
-## Your Choices
-
-- You can disable the floating Google Calendar button in Settings.
-- You can clear local data in Settings.
-- You can choose whether to use Google Drive backup and Google Calendar sync.
+To delete the Drive backup, open Google Drive > Settings > Manage apps, find Subly and choose "Delete hidden app data".
 
 ## Contact
 

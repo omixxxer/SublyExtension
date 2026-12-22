@@ -26,6 +26,13 @@ type Store = {
   state: AppState
   setSubscriptions: (subs: Subscription[]) => void
   setSettings: (settings: AppSettings) => void
+  /** Latest state, including changes not rendered yet. Use it in async code instead of `state`. */
+  getState: () => AppState
+  /** Changes one subscription in the latest state; does nothing if it no longer exists. */
+  updateSubscription: (id: string, update: (s: Subscription) => Subscription) => void
+  updateSettings: (patch: Partial<AppSettings>) => void
+  /** Replaces everything at once (restore, reset). */
+  replaceState: (next: AppState) => void
   ready: boolean
   persistence: PersistenceStatus
 }
@@ -41,7 +48,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [ready, setReady] = useState(false)
   const [persistence, setPersistence] = useState<PersistenceStatus>({ kind: 'ok' })
 
-  // Latest in-memory state, read by the (async) save loop.
+  // Latest in-memory state, updated synchronously by `commit` so async code never
+  // works on a stale render snapshot.
   const stateRef = useRef(state)
   // JSON of what is known to be in storage right now; used to skip no-op writes and
   // to recognise our own writes when they come back through the change listener.
@@ -114,7 +122,6 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   // Persist changes (debounced).
   useEffect(() => {
-    stateRef.current = state
     if (!ready || loadFailedRef.current) return
     if (savingRef.current) return // the in-flight save reschedules itself if needed
     if (saveTimerRef.current !== null) {
@@ -160,18 +167,36 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     })
   }, [ready])
 
+  const commit = useCallback((update: (prev: AppState) => AppState) => {
+    stateRef.current = update(stateRef.current)
+    setState(stateRef.current)
+  }, [])
+
+  const getState = useCallback(() => stateRef.current, [])
   const setSubscriptions = useCallback(
-    (subs: Subscription[]) => setState(prev => ({ ...prev, subscriptions: subs })),
-    [],
+    (subscriptions: Subscription[]) => commit(prev => ({ ...prev, subscriptions })),
+    [commit],
   )
   const setSettings = useCallback(
-    (settings: AppSettings) => setState(prev => ({ ...prev, settings })),
-    [],
+    (settings: AppSettings) => commit(prev => ({ ...prev, settings })),
+    [commit],
   )
+  const updateSubscription = useCallback(
+    (id: string, update: (s: Subscription) => Subscription) => commit(prev => ({
+      ...prev,
+      subscriptions: prev.subscriptions.map(s => (s.id === id ? update(s) : s)),
+    })),
+    [commit],
+  )
+  const updateSettings = useCallback(
+    (patch: Partial<AppSettings>) => commit(prev => ({ ...prev, settings: { ...prev.settings, ...patch } })),
+    [commit],
+  )
+  const replaceState = useCallback((next: AppState) => commit(() => next), [commit])
 
   const value = useMemo<Store>(
-    () => ({ state, setSubscriptions, setSettings, ready, persistence }),
-    [state, setSubscriptions, setSettings, ready, persistence],
+    () => ({ state, setSubscriptions, setSettings, getState, updateSubscription, updateSettings, replaceState, ready, persistence }),
+    [state, setSubscriptions, setSettings, getState, updateSubscription, updateSettings, replaceState, ready, persistence],
   )
 
   return <StoreContext.Provider value={value}>{children}</StoreContext.Provider>

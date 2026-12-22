@@ -232,6 +232,8 @@ export type FaultyTerminalProps = React.HTMLAttributes<HTMLDivElement> & {
   digitSize?: number
   timeScale?: number
   pause?: boolean
+  /** Draw one frame instead of animating (reduced motion). */
+  still?: boolean
   scanlineIntensity?: number
   glitchAmount?: number
   flickerAmount?: number
@@ -249,12 +251,16 @@ export type FaultyTerminalProps = React.HTMLAttributes<HTMLDivElement> & {
   baseColor?: string
 }
 
+// It is only a background: 30 fps looks the same and halves the GPU work.
+const FRAME_MS = 1000 / 30
+
 export default function FaultyTerminal({
   scale = 1,
   gridMul = [2, 1],
   digitSize = 1.5,
   timeScale = 0.3,
   pause = false,
+  still = false,
   scanlineIntensity = 0.3,
   glitchAmount = 1,
   flickerAmount = 1,
@@ -350,7 +356,8 @@ export default function FaultyTerminal({
     programRef.current = program
 
     const mesh = new Mesh(gl, { geometry, program })
-    const mouseTarget: (Window & typeof globalThis) | HTMLElement | null = mouseReact ? window : null
+    const mouseTarget: (Window & typeof globalThis) | HTMLElement | null = mouseReact && !still ? window : null
+    let lastFrame = 0
 
     function resize() {
       const containerEl = containerRef.current
@@ -362,15 +369,21 @@ export default function FaultyTerminal({
         gl.canvas.height,
         gl.canvas.width / gl.canvas.height,
       ) as unknown as Color
+      // Resizing clears the canvas, and nothing else would redraw it.
+      if (still) draw(performance.now())
     }
 
     const resizeObserver = new ResizeObserver(() => resize())
     resizeObserver.observe(container)
-    resize()
 
     const update = (t: number) => {
       rafRef.current = requestAnimationFrame(update)
+      if (t - lastFrame < FRAME_MS - 2) return
+      lastFrame = t
+      draw(t)
+    }
 
+    const draw = (t: number) => {
       const uniforms = program.uniforms as Record<string, { value: any }>
 
       if (pageLoadAnimation && loadAnimationStartRef.current === 0) {
@@ -388,12 +401,12 @@ export default function FaultyTerminal({
       if (pageLoadAnimation && loadAnimationStartRef.current > 0) {
         const animationDuration = 2000
         const animationElapsed = t - loadAnimationStartRef.current
-        const progress = Math.min(animationElapsed / animationDuration, 1)
+        const progress = still ? 1 : Math.min(animationElapsed / animationDuration, 1)
         uniforms.uPageLoadProgress.value = progress
       }
 
       if (mouseReact) {
-        const dampingFactor = 0.08
+        const dampingFactor = 0.15
         const smoothMouse = smoothMouseRef.current
         const mouse = mouseRef.current
         smoothMouse.x += (mouse.x - smoothMouse.x) * dampingFactor
@@ -422,8 +435,9 @@ export default function FaultyTerminal({
       renderer.render({ scene: mesh })
     }
 
-    rafRef.current = requestAnimationFrame(update)
     container.appendChild(gl.canvas)
+    resize()
+    if (!still) rafRef.current = requestAnimationFrame(update)
 
     if (mouseReact && mouseTarget) {
       mouseTarget.addEventListener('mousemove', handleMouseMove as EventListener)
@@ -444,6 +458,7 @@ export default function FaultyTerminal({
   }, [
     resolvedDpr,
     pause,
+    still,
     timeScale,
     scale,
     gridMul,

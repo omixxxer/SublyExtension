@@ -1,5 +1,6 @@
-import type { AppSettings, AppState, Subscription } from './types'
+import type { AppSettings, AppState, Period, Subscription } from './types'
 import { logger } from './logger'
+import { formatYmdLocal, parseYmdLocal } from './renewals'
 
 const KEY = 'subly:state'
 
@@ -69,7 +70,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   language: 'es',
   currencyDisplayMode: 'original',
   baseCurrency: 'USD',
-  calendarAutoSyncAll: true,
+  calendarAutoSyncAll: false,
   calendarFloatingButtonEnabled: true,
   calendarReminderDaysBefore: 1,
   calendarReminderMethod: 'popup',
@@ -78,30 +79,81 @@ export const DEFAULT_SETTINGS: AppSettings = {
   driveLastBackupAt: undefined,
 }
 
+const PERIODS: Period[] = ['monthly', 'quarterly', 'semiannual', 'annual']
+
+/** A saved entry in a shape the views can rely on, or null when that would mean inventing data. */
+function readSubscription(raw: unknown): Subscription | null {
+  if (!raw || typeof raw !== 'object') return null
+  const sub = raw as Record<string, any>
+
+  const name = typeof sub.name === 'string' || typeof sub.name === 'number' ? String(sub.name).trim() : ''
+  const price = typeof sub.price === 'string' && sub.price.trim() ? Number(sub.price) : sub.price
+  const currency = String(sub.currency ?? 'USD').trim().toUpperCase()
+  const day = String(sub.startDate ?? '').slice(0, 10)
+  const date = parseYmdLocal(day)
+
+  if (!name || typeof price !== 'number' || !Number.isFinite(price)) return null
+  if (!/^[A-Z]{3}$/.test(currency) || !PERIODS.includes(sub.period) || !date) return null
+
+  const categories = Array.from(new Set(
+    [...(Array.isArray(sub.categories) ? sub.categories : []), typeof sub.category === 'string' ? sub.category : '']
+      .map(v => String(v || '').trim())
+      .filter(Boolean),
+  ))
+  const { reminder, calendar } = sub
+
+  return {
+    ...sub,
+    id: String(sub.id ?? '').trim() || createId(),
+    name,
+    price,
+    currency,
+    period: sub.period,
+    startDate: /^\d{4}-\d{2}-\d{2}$/.test(day) ? day : formatYmdLocal(date),
+    categories: categories.length ? categories : undefined,
+    category: categories[0],
+    reminder: reminder && typeof reminder === 'object' ? reminder : undefined,
+    calendar: calendar && typeof calendar.calendarId === 'string' ? calendar : undefined,
+  }
+}
+
+/** Splits saved entries into usable ones and those to set aside. */
+function readSubscriptions(entries: unknown[]) {
+  const subscriptions: Subscription[] = []
+  const damaged: unknown[] = []
+  const ids = new Set<string>()
+  for (const entry of entries) {
+    const sub = readSubscription(entry)
+    if (!sub) {
+      damaged.push(entry)
+      continue
+    }
+    // Two entries with one id would be edited and deleted together, and share one event.
+    const unique = ids.has(sub.id) ? { ...sub, id: createId(), calendar: undefined } : sub
+    ids.add(unique.id)
+    subscriptions.push(unique)
+  }
+  return { subscriptions, damaged }
+}
+
+function asEntries(v: unknown): unknown[] {
+  if (Array.isArray(v)) return v
+  return v === undefined || v === null ? [] : [v]
+}
+
 export function normalizeState(raw: unknown): AppState {
   const input = migrateState(raw) as Partial<AppState> | null
-  const rawSubscriptions = Array.isArray(input?.subscriptions) ? input!.subscriptions : []
-  const subscriptions = rawSubscriptions.map((sub) => {
-    const list = [
-      ...(Array.isArray(sub?.categories) ? sub.categories : []),
-      typeof sub?.category === 'string' ? sub.category : '',
-    ]
-      .map(v => String(v || '').trim())
-      .filter(Boolean)
-
-    const uniqueCategories = Array.from(new Set(list))
-
-    return {
-      ...sub,
-      categories: uniqueCategories.length ? uniqueCategories : undefined,
-      category: uniqueCategories[0] ?? undefined,
-    }
-  })
+  // Damaged entries are read again each time: a later version may understand them.
+  const { subscriptions, damaged } = readSubscriptions(
+    input ? [...asEntries(input.subscriptions), ...asEntries(input.damagedSubscriptions)] : asEntries(raw),
+  )
   const rawSettings = (input as AppState | undefined)?.settings
   const language = rawSettings?.language === 'en' ? 'en' : 'es'
   const display = rawSettings?.currencyDisplayMode === 'convertToBase' ? 'convertToBase' : 'original'
-  const baseCurrency = String(rawSettings?.baseCurrency ?? DEFAULT_SETTINGS.baseCurrency).trim().toUpperCase() || DEFAULT_SETTINGS.baseCurrency
-  const calendarAutoSyncAll = Boolean(rawSettings?.calendarAutoSyncAll ?? DEFAULT_SETTINGS.calendarAutoSyncAll)
+  const savedBase = String(rawSettings?.baseCurrency ?? '').trim().toUpperCase()
+  const baseCurrency = /^[A-Z]{3}$/.test(savedBase) ? savedBase : DEFAULT_SETTINGS.baseCurrency
+  // It used to be on unless turned off, so saved data without the setting keeps syncing.
+  const calendarAutoSyncAll = Boolean(rawSettings?.calendarAutoSyncAll ?? (input ? true : DEFAULT_SETTINGS.calendarAutoSyncAll))
   const calendarFloatingButtonEnabled = rawSettings?.calendarFloatingButtonEnabled === false ? false : true
 
   const toIntInRange = (v: unknown, fallback: number, min: number, max: number) => {
@@ -141,7 +193,24 @@ export function normalizeState(raw: unknown): AppState {
       driveBackupFileId,
       driveLastBackupAt,
     },
+    ...(damaged.length ? { damagedSubscriptions: damaged } : {}),
   }
+}
+
+/**
+ * Reads a Drive backup. Throws unless it really holds saved data: anything else would
+ * normalise to an empty account and wipe the user's subscriptions.
+ */
+export function parseBackup(json: string): AppState {
+  let parsed: any
+  try {
+    parsed = JSON.parse(json)
+  } catch {
+    parsed = null
+  }
+  const state = parsed?.state ?? parsed
+  if (!Array.isArray(state?.subscriptions)) throw new Error('Invalid backup file')
+  return normalizeState(state)
 }
 
 function isExtension() {
@@ -218,49 +287,4 @@ export function createId(): string {
   const c = globalThis.crypto
   if (c && typeof c.randomUUID === 'function') return c.randomUUID()
   return `${Date.now()}-${Math.random().toString(16).slice(2)}`
-}
-
-export function nextRenewalDate(startDate: string, period: Subscription['period'], from = new Date()): Date {
-  const [y, m, d] = startDate.split('-').map(Number)
-  
-  // Validate month and day are in reasonable ranges
-  if (!Number.isFinite(y) || !Number.isFinite(m) || !Number.isFinite(d)) return from
-  if (m < 1 || m > 12 || d < 1 || d > 31) return from
-  
-  const base = new Date(y, (m ?? 1) - 1, d ?? 1)
-  if (Number.isNaN(base.getTime())) return from
-
-  /**
-   * Safely add months to a date, handling end-of-month dates.
-   * Remembers the original day to restore it when possible.
-   * E.g., Jan 31 + 1 month = Feb 28/29, then + 1 month = Mar 31.
-   * See: https://stackoverflow.com/questions/5645058
-   */
-  const addMonths = (date: Date, months: number, originalDay: number): Date => {
-    let year = date.getFullYear()
-    let month = date.getMonth() + months
-    
-    // Handle month overflow
-    year += Math.floor(month / 12)
-    month = month % 12
-    
-    // Try to create date with the original day
-    let result = new Date(year, month, originalDay)
-    
-    // If day doesn't exist in target month, use last day of that month
-    if (result.getMonth() !== month) {
-      result = new Date(year, month + 1, 0)
-    }
-    
-    return result
-  }
-
-  const step = period === 'monthly' ? 1 : period === 'quarterly' ? 3 : period === 'semiannual' ? 6 : 12
-  const originalDay = base.getDate() // Remember the subscription's original day
-  let cursor = new Date(base)
-  
-  while (cursor.getTime() <= from.getTime()) {
-    cursor = addMonths(cursor, step, originalDay)
-  }
-  return cursor
 }

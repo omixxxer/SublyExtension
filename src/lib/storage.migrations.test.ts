@@ -64,6 +64,14 @@ describe('normalizeState()', () => {
     expect(state.settings.baseCurrency).toBe(DEFAULT_SETTINGS.baseCurrency)
   })
 
+  it('leaves automatic sync off for new users only', () => {
+    const autoSync = (raw: unknown) => normalizeState(raw).settings.calendarAutoSyncAll
+    expect(autoSync(null)).toBe(false)
+    expect(autoSync(legacyState)).toBe(true) // saved before the setting existed
+    expect(autoSync({ settings: { calendarAutoSyncAll: true } })).toBe(true)
+    expect(autoSync({ settings: { calendarAutoSyncAll: false } })).toBe(false)
+  })
+
   it('upgrades legacy data without losing subscriptions', () => {
     const state = normalizeState(legacyState)
     expect(state.subscriptions).toHaveLength(1)

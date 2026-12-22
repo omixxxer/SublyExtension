@@ -1,102 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import type { Subscription } from '../lib/types'
-import { nextRenewalDate } from '../lib/storage'
+import { annualCost, chargesInRange, monthlyEquivalent, nextRenewalDate } from '../lib/renewals'
 import { SimpleBarChart, SimpleLineChart, SimplePieChart } from '../components/SimpleCharts'
 import { exportElementToPng, exportRowsToCsv } from '../lib/export'
-import { convertCurrencySync, formatCurrency, getRates } from '../lib/money'
+import { convertCurrencySync, formatCurrency } from '../lib/money'
+import { useFxRates } from '../lib/useFxRates'
 import GradientText from '../components/ui/GradientText'
 import { useStore } from '../store'
 import { useI18n } from '../lib/i18n'
 
-function monthlyEquivalent(s: Subscription) {
-  if (!Number.isFinite(s.price)) return 0
-  switch (s.period) {
-    case 'monthly':
-      return s.price
-    case 'quarterly':
-      return s.price / 3
-    case 'semiannual':
-      return s.price / 6
-    case 'annual':
-      return s.price / 12
-  }
-}
-
-function periodMonths(s: Subscription) {
-  return s.period === 'monthly' ? 1 : s.period === 'quarterly' ? 3 : s.period === 'semiannual' ? 6 : 12
-}
-
-function annualCost(s: Subscription) {
-  const step = periodMonths(s)
-  if (!Number.isFinite(s.price)) return 0
-  return (s.price * 12) / step
-}
-
-function linearProjection(values: number[], monthsForward: number) {
-  const clean = values.map(v => (Number.isFinite(v) ? v : 0))
-  const n = clean.length
-  if (n === 0) return Array.from({ length: monthsForward }, () => 0)
-  if (n === 1) return Array.from({ length: monthsForward }, () => Math.max(0, clean[0]))
-
-  let sumX = 0
-  let sumY = 0
-  let sumXY = 0
-  let sumXX = 0
-  for (let i = 0; i < n; i += 1) {
-    const x = i
-    const y = clean[i]
-    sumX += x
-    sumY += y
-    sumXY += x * y
-    sumXX += x * x
-  }
-  const denom = (n * sumXX) - (sumX * sumX)
-  const slope = denom === 0 ? 0 : ((n * sumXY) - (sumX * sumY)) / denom
-  const intercept = (sumY - (slope * sumX)) / n
-
-  return Array.from({ length: monthsForward }, (_, i) => {
-    const y = intercept + slope * (n + i)
-    return Math.max(0, y)
-  })
-}
-
-function makeFutureMonthLabels(startFrom: Date, count: number, locale: string) {
-  return Array.from({ length: count }, (_, i) => {
-    const d = new Date(startFrom.getFullYear(), startFrom.getMonth() + i, 1)
-    return d.toLocaleString(locale, { month: 'short' })
-  })
-}
+/** Months shown before the projection (the last one is the current month), and at most after it. */
+const PAST_MONTHS = 12
+const MAX_PROJECTION_MONTHS = 6
 
 function capitalizeFirst(value: string) {
   if (!value) return value
   return value[0].toUpperCase() + value.slice(1)
-}
-
-function parseYmdLocal(ymd: string): Date | null {
-  const [y, m, d] = String(ymd).split('-').map(Number)
-  const dt = new Date(y, (m ?? 1) - 1, d ?? 1)
-  return Number.isNaN(dt.getTime()) ? null : dt
-}
-
-function addMonths(date: Date, months: number) {
-  const copy = new Date(date)
-  copy.setMonth(copy.getMonth() + months)
-  return copy
-}
-
-function occurrencesInRange(startDate: string, stepMonths: number, from: Date, to: Date): Date[] {
-  const base = parseYmdLocal(startDate)
-  if (!base) return []
-  let cursor = new Date(base)
-  while (cursor.getTime() < from.getTime()) {
-    cursor = addMonths(cursor, stepMonths)
-  }
-  const out: Date[] = []
-  while (cursor.getTime() <= to.getTime()) {
-    out.push(new Date(cursor))
-    cursor = addMonths(cursor, stepMonths)
-  }
-  return out
 }
 
 export function Dashboard() {
@@ -105,39 +23,12 @@ export function Dashboard() {
   const displayMode = state.settings.currencyDisplayMode ?? 'original'
   const baseCurrency = (state.settings.baseCurrency || 'USD').toUpperCase()
 
-  const [fxTick, setFxTick] = useState(0)
-  const [fxStatus, setFxStatus] = useState<'idle' | 'loading' | 'ready' | 'unavailable'>('idle')
+  const { fxStatus, fxTick } = useFxRates(baseCurrency, displayMode === 'convertToBase')
 
   const [trendWindow, setTrendWindow] = useState<3 | 6 | 12>(6)
   const [projectionMonths, setProjectionMonths] = useState<3 | 6>(3)
   const [compareA, setCompareA] = useState<string>('')
   const [compareB, setCompareB] = useState<string>('')
-
-  useEffect(() => {
-    if (displayMode !== 'convertToBase') return
-    let cancelled = false
-
-    setFxStatus('loading')
-
-    void (async () => {
-      const rates = await getRates(baseCurrency)
-      if (cancelled) return
-      if (rates) {
-        setFxStatus('ready')
-        setFxTick(t => t + 1)
-      } else {
-        setFxStatus('unavailable')
-      }
-    })()
-
-    return () => {
-      cancelled = true
-    }
-  }, [baseCurrency, displayMode])
-
-  useEffect(() => {
-    if (displayMode !== 'convertToBase') setFxStatus('idle')
-  }, [displayMode])
 
   const chartElsRef = useRef(new Map<string, HTMLDivElement>())
   const setChartEl = (key: string) => (el: HTMLDivElement | null) => {
@@ -274,44 +165,38 @@ export function Dashboard() {
     return list
   }, [state.subscriptions])
 
-  const monthlyProjectionByCurrency = useMemo(() => {
+  // What is actually charged each month: the past year, plus the months ahead for the projection.
+  const monthlyChargesByCurrency = useMemo(() => {
     const now = new Date()
-    const months = Array.from({ length: 12 }, (_, i) => new Date(now.getFullYear(), now.getMonth() - (11 - i), 1))
-    const labels = months.map(d => d.toLocaleString(language === 'es' ? 'es-ES' : 'en-US', { month: 'short' }))
-
-    const byCurrency = new Map<string, number[]>()
-    for (const cur of currencies) {
-      byCurrency.set(cur, Array.from({ length: 12 }, () => 0))
-    }
+    const months = Array.from(
+      { length: PAST_MONTHS + MAX_PROJECTION_MONTHS },
+      (_, i) => new Date(now.getFullYear(), now.getMonth() - (PAST_MONTHS - 1) + i, 1),
+    )
+    const byCurrency = new Map(currencies.map(cur => [cur, months.map(() => 0)]))
 
     for (const s of state.subscriptions) {
+      if (!Number.isFinite(s.price)) continue
       const rawCur = (s.currency || 'USD').toUpperCase()
-      const cur = displayMode === 'convertToBase' ? baseCurrency : rawCur
-      if (!byCurrency.has(cur)) byCurrency.set(cur, Array.from({ length: 12 }, () => 0))
-      const step = periodMonths(s)
-
-      for (let i = 0; i < months.length; i++) {
-        const monthStart = months[i]
-        const monthEnd = new Date(monthStart.getFullYear(), monthStart.getMonth() + 1, 0, 23, 59, 59, 999)
-        const occ = occurrencesInRange(s.startDate, step, monthStart, monthEnd)
-        if (!occ.length) continue
-        const arr = byCurrency.get(cur)!
-        const amount = s.price * occ.length
-        arr[i] += displayMode === 'convertToBase' ? convertCurrencySync(amount, rawCur, baseCurrency) : amount
-      }
+      const convert = displayMode === 'convertToBase'
+      const amount = convert ? convertCurrencySync(s.price, rawCur, baseCurrency) : s.price
+      const values = byCurrency.get(convert ? baseCurrency : rawCur)
+      if (!values) continue
+      months.forEach((start, i) => {
+        const end = new Date(start.getFullYear(), start.getMonth() + 1, 0)
+        values[i] += amount * chargesInRange(s.startDate, s.period, start, end).length
+      })
     }
 
-    return { labels, byCurrency }
+    return { months, byCurrency }
   }, [baseCurrency, currencies, displayMode, fxTick, state.subscriptions])
 
   const advancedByCurrency = useMemo(() => {
     const locale = language === 'es' ? 'es-ES' : 'en-US'
-    const fullLabels = monthlyProjectionByCurrency.labels
-    const now = new Date()
-    const fullMonthLabels = Array.from({ length: 12 }, (_, i) => {
-      const d = new Date(now.getFullYear(), now.getMonth() - (11 - i), 1)
-      return capitalizeFirst(d.toLocaleString(locale, { month: 'long' }))
-    })
+    const labels = monthlyChargesByCurrency.months.map(d => d.toLocaleString(locale, { month: 'short' }))
+    const fullLabels = labels.slice(0, PAST_MONTHS)
+    const fullMonthLabels = monthlyChargesByCurrency.months
+      .slice(0, PAST_MONTHS)
+      .map(d => capitalizeFirst(d.toLocaleString(locale, { month: 'long' })))
     const out = new Map<string, {
       trendLabels: string[]
       trendValues: number[]
@@ -324,13 +209,9 @@ export function Dashboard() {
       projectionTotal: number
     }>()
 
-    const nextMonthStart = new Date()
-    nextMonthStart.setDate(1)
-    nextMonthStart.setMonth(nextMonthStart.getMonth() + 1)
-
     for (const cur of currencies) {
-      const series = monthlyProjectionByCurrency.byCurrency.get(cur) ?? []
-      const safeSeries = series.length ? series : Array.from({ length: 12 }, () => 0)
+      const charges = monthlyChargesByCurrency.byCurrency.get(cur) ?? []
+      const safeSeries = charges.slice(0, PAST_MONTHS)
       const trendValues = safeSeries.slice(-trendWindow)
       const trendLabels = fullLabels.slice(-trendWindow)
 
@@ -354,8 +235,8 @@ export function Dashboard() {
       const lastDelta = last - prev
       const lastPct = prev === 0 ? null : (lastDelta / prev) * 100
 
-      const projectionValues = linearProjection(trendValues, projectionMonths)
-      const projectionLabels = makeFutureMonthLabels(nextMonthStart, projectionMonths, locale)
+      const projectionValues = charges.slice(PAST_MONTHS, PAST_MONTHS + projectionMonths)
+      const projectionLabels = labels.slice(PAST_MONTHS, PAST_MONTHS + projectionMonths)
       const projectionTotal = projectionValues.reduce((sum, v) => sum + v, 0)
 
       out.set(cur, {
@@ -372,7 +253,7 @@ export function Dashboard() {
     }
 
     return out
-  }, [currencies, language, monthlyProjectionByCurrency.byCurrency, monthlyProjectionByCurrency.labels, projectionMonths, trendWindow])
+  }, [currencies, language, monthlyChargesByCurrency, projectionMonths, trendWindow])
 
   const comparison = useMemo(() => {
     const a = state.subscriptions.find(s => s.id === compareA)
@@ -407,7 +288,7 @@ export function Dashboard() {
       annual: { a: aShownAnnual, b: bShownAnnual, delta: annualDelta },
       isComparable: displayMode === 'convertToBase' || sameCurrency,
     }
-  }, [baseCurrency, compareA, compareB, displayMode, state.subscriptions])
+  }, [baseCurrency, compareA, compareB, displayMode, fxTick, state.subscriptions])
 
   const annualTopByCurrency = useMemo(() => {
     const map = new Map<string, { label: string; value: number }[]>()
@@ -571,12 +452,12 @@ export function Dashboard() {
                           labels={advanced.trendLabels}
                           values={advanced.trendValues}
                           formatValue={(v) => formatCurrency(v, cur)}
-                          ariaLabel="Monthly trend"
+                          ariaLabel={t('dashboard.trendTitle') ?? 'Tendencia mensual'}
                         />
                       </div>
                       <div className="mt-3 grid grid-cols-2 gap-2 text-xs sm:grid-cols-3">
                         <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 dark:border-slate-800 dark:bg-slate-950/40">
-                          <div className="text-slate-500 dark:text-slate-400">{t('dashboard.lastMonth') ?? 'Último mes'}</div>
+                          <div className="text-slate-500 dark:text-slate-400">{t('dashboard.currentMonth') ?? 'Este mes'}</div>
                           <div className="font-semibold text-slate-800 dark:text-slate-100">{formatCurrency(advanced.lastMonthValue, cur)}</div>
                         </div>
                         <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 dark:border-slate-800 dark:bg-slate-950/40">
@@ -634,7 +515,7 @@ export function Dashboard() {
                           labels={advanced.projectionLabels}
                           values={advanced.projectionValues}
                           formatValue={(v) => formatCurrency(v, cur)}
-                          ariaLabel="Projection"
+                          ariaLabel={t('dashboard.projectionTitle') ?? 'Proyección de gasto'}
                         />
                       </div>
                       <div className="mt-3 grid grid-cols-2 gap-2 text-xs sm:grid-cols-3">

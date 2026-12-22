@@ -23,6 +23,8 @@ export type StepperProps = {
   nextButtonProps?: React.ButtonHTMLAttributes<HTMLButtonElement>
   backButtonText?: string
   nextButtonText?: string
+  completeButtonText?: string
+  closeLabel?: string
   disableStepIndicators?: boolean
   renderStepIndicator?: (args: StepperRenderStepIndicatorArgs) => React.ReactNode
 
@@ -50,6 +52,8 @@ export default function Stepper({
   nextButtonProps = {},
   backButtonText = 'Back',
   nextButtonText = 'Continue',
+  completeButtonText = 'Complete',
+  closeLabel = 'Close',
   disableStepIndicators = false,
   renderStepIndicator,
   isOpen = true,
@@ -179,7 +183,7 @@ export default function Stepper({
               )}
 
               <button onClick={isLastStep ? handleComplete : handleNext} className="next-button" {...nextButtonProps}>
-                {isLastStep ? 'Complete' : nextButtonText}
+                {isLastStep ? completeButtonText : nextButtonText}
               </button>
             </div>
           </div>
@@ -198,14 +202,14 @@ export default function Stepper({
     <div className={overlayClasses}>
       <div className={containerClasses}>
         {handleRequestClose && (
-          <button type="button" className="stepper-close" onClick={handleRequestClose} aria-label="Cerrar">
+          <button type="button" className="stepper-close" onClick={handleRequestClose} aria-label={closeLabel}>
             ×
           </button>
         )}
         {content}
       </div>
       {handleRequestClose && (
-        <button type="button" className="stepper-overlay-dismiss" onClick={handleRequestClose} aria-label="Cerrar" />
+        <button type="button" className="stepper-overlay-dismiss" onClick={handleRequestClose} aria-label={closeLabel} />
       )}
     </div>
   )

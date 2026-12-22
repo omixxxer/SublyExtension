@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { nextRenewalDate } from './storage'
+import { chargesInRange, formatYmdLocal, nextRenewalDate, parseYmdLocal, recurrenceRule } from './renewals'
 
 describe('nextRenewalDate()', () => {
   describe('End-of-month edge cases', () => {
@@ -60,7 +60,7 @@ describe('nextRenewalDate()', () => {
       expect(result.getDate()).toBe(15)
     })
 
-    it('Should return same date if it matches exactly', () => {
+    it('Should return the following renewal on the sign-up day itself', () => {
       const from = new Date(2024, 0, 15)
       const result = nextRenewalDate('2024-01-15', 'monthly', from)
       expect(result.getFullYear()).toBe(2024)
@@ -225,7 +225,7 @@ describe('nextRenewalDate()', () => {
       for (let i = 0; i < 12; i++) {
         const next = nextRenewalDate('2024-01-31', 'monthly', current)
         renewals.push({ month: next.getMonth(), day: next.getDate() })
-        current = new Date(next.getTime() + 1)
+        current = new Date(next.getFullYear(), next.getMonth(), next.getDate() + 1)
       }
 
       expect(renewals[0]).toEqual({ month: 0, day: 31 })  // Jan 31
@@ -241,5 +241,65 @@ describe('nextRenewalDate()', () => {
       expect(renewals[10]).toEqual({ month: 10, day: 30 }) // Nov 30
       expect(renewals[11]).toEqual({ month: 11, day: 31 }) // Dec 31
     })
+  })
+})
+
+describe('renewals due today', () => {
+  it.each([0, 12, 23])('counts one due today, at %i:00', (hour) => {
+    const next = nextRenewalDate('2026-01-22', 'monthly', new Date(2026, 11, 22, hour))
+    expect(formatYmdLocal(next)).toBe('2026-12-22')
+  })
+
+  it('moves on the day after', () => {
+    expect(formatYmdLocal(nextRenewalDate('2026-01-22', 'monthly', new Date(2026, 11, 23)))).toBe('2027-01-22')
+  })
+
+  it('counts one due on the last day of a shorter month', () => {
+    expect(formatYmdLocal(nextRenewalDate('2026-01-31', 'monthly', new Date(2026, 1, 28, 9)))).toBe('2026-02-28')
+  })
+})
+
+describe('chargesInRange()', () => {
+  const charges = (start: string, period: 'monthly' | 'quarterly' | 'annual', from: Date, to: Date) =>
+    chargesInRange(start, period, from, to).map(formatYmdLocal)
+
+  it('does not drift after a short month', () => {
+    expect(charges('2026-01-31', 'monthly', new Date(2026, 0, 1), new Date(2026, 4, 31)))
+      .toEqual(['2026-01-31', '2026-02-28', '2026-03-31', '2026-04-30', '2026-05-31'])
+  })
+
+  it('includes both ends and the start date, and nothing before it', () => {
+    expect(charges('2026-03-10', 'monthly', new Date(2026, 0, 1), new Date(2026, 3, 10)))
+      .toEqual(['2026-03-10', '2026-04-10'])
+  })
+
+  it('returns a yearly charge only in its month', () => {
+    expect(charges('2024-02-29', 'annual', new Date(2026, 0, 1), new Date(2028, 11, 31)))
+      .toEqual(['2026-02-28', '2027-02-28', '2028-02-29'])
+  })
+
+  it('returns nothing for an invalid date', () => {
+    expect(charges('nope', 'monthly', new Date(2026, 0, 1), new Date(2026, 11, 31))).toEqual([])
+    expect(charges(undefined as never, 'monthly', new Date(2026, 0, 1), new Date(2026, 11, 31))).toEqual([])
+  })
+})
+
+describe('recurrenceRule()', () => {
+  it.each([
+    ['2026-01-28', 'monthly', 'RRULE:FREQ=MONTHLY'],
+    ['2026-01-29', 'monthly', 'RRULE:FREQ=MONTHLY;BYMONTHDAY=28,29;BYSETPOS=-1'],
+    ['2026-01-30', 'quarterly', 'RRULE:FREQ=MONTHLY;INTERVAL=3;BYMONTHDAY=28,29,30;BYSETPOS=-1'],
+    ['2026-08-31', 'semiannual', 'RRULE:FREQ=MONTHLY;INTERVAL=6;BYMONTHDAY=-1'],
+    ['2026-01-31', 'annual', 'RRULE:FREQ=YEARLY'],
+    ['2024-02-29', 'annual', 'RRULE:FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=-1'],
+  ] as const)('%s %s', (start, period, rule) => {
+    expect(recurrenceRule(start, period)).toBe(rule)
+  })
+})
+
+describe('local dates', () => {
+  it('round-trips a day whatever the time zone', () => {
+    expect(formatYmdLocal(parseYmdLocal('2026-03-01')!)).toBe('2026-03-01')
+    expect(formatYmdLocal(new Date(2026, 6, 1, 0, 30))).toBe('2026-07-01')
   })
 })

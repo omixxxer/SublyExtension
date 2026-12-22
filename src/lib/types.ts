@@ -83,4 +83,6 @@ export type AppSettings = {
 export type AppState = {
   subscriptions: Subscription[]
   settings: AppSettings
+  /** Saved entries that can't be read as a subscription, kept exactly as they were. */
+  damagedSubscriptions?: unknown[]
 }

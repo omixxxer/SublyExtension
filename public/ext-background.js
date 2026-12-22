@@ -14,30 +14,16 @@ chrome.runtime.onMessage.addListener((message, sender) => {
     return
   }
 
-  // Forward reload requests to any open Google Calendar tabs so they refresh immediately.
+  // Ask open Google Calendar tabs to refresh. The content script decides whether it is safe,
+  // so there is no fallback to chrome.tabs.reload: it would discard an event being edited.
   if (message?.type === 'RELOAD_CALENDAR') {
-    try {
-      chrome.tabs.query({ url: '*://calendar.google.com/*' }, (tabs) => {
-        if (!tabs || tabs.length === 0) return
-        for (const t of tabs) {
-          try {
-            // Prefer telling the content script to reload itself. Use callback to
-            // detect if the content script isn't present and fallback to reload.
-            chrome.tabs.sendMessage(t.id, { type: 'RELOAD_CALENDAR' }, (resp) => {
-              if (chrome.runtime.lastError) {
-                try {
-                  chrome.tabs.reload(t.id)
-                } catch {}
-              }
-            })
-          } catch {
-            try {
-              chrome.tabs.reload(t.id)
-            } catch {}
-          }
-        }
-      })
-    } catch {}
-    return
+    chrome.tabs.query({ url: 'https://calendar.google.com/*' }, (tabs) => {
+      for (const tab of tabs ?? []) {
+        if (typeof tab.id !== 'number') continue
+        chrome.tabs.sendMessage(tab.id, { type: 'RELOAD_CALENDAR' }).catch(() => {
+          // Tab opened before the extension was installed: nobody is listening.
+        })
+      }
+    })
   }
 })

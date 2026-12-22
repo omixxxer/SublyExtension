@@ -78,15 +78,19 @@
   } catch {
     // ignore
   }
-  // Listen for runtime messages to reload the calendar page.
+
+  // Reloading would lose an event being created or edited.
+  function isUserEditing() {
+    if (location.pathname.includes('/eventedit')) return true
+    const active = document.activeElement
+    if (active && (active.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName))) return true
+    return Array.from(document.querySelectorAll('[role="dialog"]')).some((el) => el.getClientRects().length > 0)
+  }
+
+  // Refresh the page after Subly changes events.
   try {
-    chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-      try {
-        if (msg && msg.type === 'RELOAD_CALENDAR') {
-          try { window.focus() } catch {}
-          try { location.reload() } catch {}
-        }
-      } catch {}
+    chrome.runtime.onMessage.addListener((msg) => {
+      if (msg?.type === 'RELOAD_CALENDAR' && !isUserEditing()) location.reload()
     })
   } catch {
     // ignore

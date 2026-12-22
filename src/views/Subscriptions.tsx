@@ -2,8 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { MAJOR_CURRENCIES } from '../lib/types'
 import type { Period, Subscription } from '../lib/types'
-import { createId, nextRenewalDate } from '../lib/storage'
-import { deleteCalendarEvent, ensureSubscriptionsCalendar, formatDateYMDLocal, upsertRecurringAllDayEvent } from '../lib/googleCalendar'
+import { createId } from '../lib/storage'
+import { formatYmdLocal, monthlyEquivalent, nextRenewalDate, parseYmdLocal } from '../lib/renewals'
+import { deleteCalendarEvent } from '../lib/googleCalendar'
+import { reloadCalendarTabs } from '../lib/calendarTabs'
+import { useCalendarSync } from '../lib/useCalendarSync'
+import { useFxRates } from '../lib/useFxRates'
 import { convertCurrencySync, formatCurrency } from '../lib/money'
 // Import/Export controls removed from this view per request
 import { useToast } from '../components/Toast'
@@ -25,18 +29,8 @@ function parseMoney(v: string) {
   return Number.isFinite(n) ? n : 0
 }
 
-function monthlyEquivalent(s: Subscription) {
-  if (!Number.isFinite(s.price)) return 0
-  switch (s.period) {
-    case 'monthly':
-      return s.price
-    case 'quarterly':
-      return s.price / 3
-    case 'semiannual':
-      return s.price / 6
-    case 'annual':
-      return s.price / 12
-  }
+function formatStartDate(ymd: string, language: 'es' | 'en') {
+  return parseYmdLocal(ymd)?.toLocaleDateString(localeForLanguage(language)) ?? ymd
 }
 
 function isValidYmd(ymd: string) {
@@ -76,37 +70,29 @@ function computeSyncSignature(subscriptions: Subscription[]) {
 export function SubscriptionsView() {
   const location = useLocation()
   const navigate = useNavigate()
-  const { state, setSubscriptions, setSettings } = useStore()
+  const { state, setSubscriptions, getState, updateSettings } = useStore()
   const { t, language } = useI18n()
   const toast = useToast()
   const displayMode = state.settings.currencyDisplayMode ?? 'original'
   const baseCurrency = (state.settings.baseCurrency || 'USD').toUpperCase()
   const calendarAutoSyncAll = Boolean(state.settings.calendarAutoSyncAll)
 
-  const settingsRef = useRef(state.settings)
-  useEffect(() => {
-    settingsRef.current = state.settings
-  }, [state.settings])
+  // This view always shows equivalents in the base currency, whatever the display mode.
+  const needsRates = state.subscriptions.some(s => (s.currency || 'USD').toUpperCase() !== baseCurrency)
+  const { fxStatus, fxTick } = useFxRates(baseCurrency, needsRates)
 
   const driveAutoErrorShownRef = useRef(false)
 
-  const autoBackupToDrive = useCallback(async (nextSubscriptions: Subscription[]) => {
-    const fileId = String(settingsRef.current.driveBackupFileId || '').trim()
+  const autoBackupToDrive = useCallback(async () => {
+    const fileId = String(getState().settings.driveBackupFileId || '').trim()
     if (!fileId) return
 
     try {
-      const nextState = {
-        ...state,
-        subscriptions: nextSubscriptions,
-        settings: settingsRef.current,
-      }
-
-      const payload = JSON.stringify({ version: 1, savedAt: new Date().toISOString(), state: nextState }, null, 2)
-      const result = await driveSaveAppStateJson({ json: payload, fileId, interactive: false })
+      const getJson = () => JSON.stringify({ version: 1, savedAt: new Date().toISOString(), state: getState() }, null, 2)
+      const result = await driveSaveAppStateJson({ getJson, fileId, interactive: false })
 
       // Keep an approximate last-backup timestamp for UI.
-      setSettings({
-        ...settingsRef.current,
+      updateSettings({
         driveBackupFileId: result.fileId,
         driveLastBackupAt: result.modifiedTime ?? new Date().toISOString(),
       })
@@ -120,24 +106,14 @@ export function SubscriptionsView() {
         t('drive.backupSaveFailed') ?? 'No se pudo guardar la copia en Google Drive.',
       ))
     }
-  }, [setSettings, state, t, toast])
+  }, [getState, t, toast, updateSettings])
 
-  const subscriptionsCalendarIdRef = useRef<string | null>(state.settings.calendarSubscriptionsCalendarId ?? null)
-  useEffect(() => {
-    subscriptionsCalendarIdRef.current = state.settings.calendarSubscriptionsCalendarId ?? null
-  }, [state.settings.calendarSubscriptionsCalendarId])
-
-  const subscriptionsRef = useRef<Subscription[]>(state.subscriptions)
-  useEffect(() => {
-    subscriptionsRef.current = state.subscriptions
-  }, [state.subscriptions])
-
-  const [syncBusyAll, setSyncBusyAll] = useState(false)
+  const { syncOne, syncAll, progress: syncProgress } = useCalendarSync()
+  const syncBusyAll = syncProgress !== null
 
   const [editingId, setEditingId] = useState<string | null>(null)
   const [isModalOpen, setIsModalOpen] = useState(false)
   const nameInputRef = useRef<HTMLInputElement | null>(null)
-  const [missingEvent, setMissingEvent] = useState<null | { id: string; name: string; calendarId?: string; eventId?: string }>(null)
 
   const [searchTerm, setSearchTerm] = useState('')
   const [filtersOpen, setFiltersOpen] = useState(false)
@@ -166,7 +142,7 @@ export function SubscriptionsView() {
   const [price, setPrice] = useState('')
   const [currency, setCurrency] = useState('USD')
   const [period, setPeriod] = useState<Period>('monthly')
-  const [startDate, setStartDate] = useState(() => new Date().toISOString().slice(0, 10))
+  const [startDate, setStartDate] = useState(() => formatYmdLocal(new Date()))
 
   const [detailId, setDetailId] = useState<string | null>(null)
 
@@ -192,13 +168,13 @@ export function SubscriptionsView() {
     setSelectedCategories([])
     setCustomCategory('')
     setPrice('')
-    setCurrency((settingsRef.current.baseCurrency || 'USD').toUpperCase())
+    setCurrency((getState().settings.baseCurrency || 'USD').toUpperCase())
     setPeriod('monthly')
-    setStartDate(new Date().toISOString().slice(0, 10))
+    setStartDate(formatYmdLocal(new Date()))
 
     setUseCustomReminder(false)
-    setCustomReminderDaysBefore(Math.max(0, Math.trunc(Number(settingsRef.current.calendarReminderDaysBefore ?? 1))))
-    setCustomReminderMethod(settingsRef.current.calendarReminderMethod === 'email' ? 'email' : 'popup')
+    setCustomReminderDaysBefore(Math.max(0, Math.trunc(Number(getState().settings.calendarReminderDaysBefore ?? 1))))
+    setCustomReminderMethod(getState().settings.calendarReminderMethod === 'email' ? 'email' : 'popup')
   }
 
   function closeModal() {
@@ -229,8 +205,8 @@ export function SubscriptionsView() {
       setCustomReminderDaysBefore(Math.max(0, Math.min(365, Math.trunc(Number(s.reminder?.daysBefore ?? 1)))))
       setCustomReminderMethod(s.reminder?.method === 'email' ? 'email' : 'popup')
     } else {
-      setCustomReminderDaysBefore(Math.max(0, Math.trunc(Number(settingsRef.current.calendarReminderDaysBefore ?? 1))))
-      setCustomReminderMethod(settingsRef.current.calendarReminderMethod === 'email' ? 'email' : 'popup')
+      setCustomReminderDaysBefore(Math.max(0, Math.trunc(Number(getState().settings.calendarReminderDaysBefore ?? 1))))
+      setCustomReminderMethod(getState().settings.calendarReminderMethod === 'email' ? 'email' : 'popup')
     }
 
     setIsModalOpen(true)
@@ -249,7 +225,7 @@ export function SubscriptionsView() {
     const categoryList = normalizeCategories(selectedCategories)
 
     const isEdit = Boolean(editingId)
-    const existing = editingId ? state.subscriptions.find(s => s.id === editingId) : undefined
+    const existing = editingId ? getState().subscriptions.find(s => s.id === editingId) : undefined
 
     const reminder: Subscription['reminder'] = useCustomReminder
       ? {
@@ -272,13 +248,11 @@ export function SubscriptionsView() {
       reminder,
     }
 
-    const list = state.subscriptions.slice()
+    const list = getState().subscriptions.slice()
     const idx = list.findIndex(s => s.id === next.id)
     if (idx >= 0) list[idx] = next
     else list.unshift(next)
 
-    // Keep refs in sync so a subsequent sync sees the latest data.
-    subscriptionsRef.current = list
     // If auto-sync is enabled, avoid triggering the background syncAll for this same change.
     if (calendarAutoSyncAll) {
       lastSyncSignatureRef.current = computeSyncSignature(list)
@@ -296,11 +270,12 @@ export function SubscriptionsView() {
     // Auto-configure the Calendar event on add/edit when enabled.
     if (calendarAutoSyncAll) {
       void (async () => {
-        const result = await syncOne(next.id, true, { quiet: true })
-        if (!result.ok) {
+        const result = await syncOne(next.id, true)
+        if (result.recreated > 0) toast.success(t('subscriptions.missingRecreated') ?? 'Evento recreado en Calendar.')
+        if (result.fail > 0) {
           toast.error(formatUserError(
             t,
-            result.error ?? '',
+            result.firstError ?? '',
             t('subscriptions.syncFailed') ?? 'Error al sincronizar.',
           ))
         }
@@ -308,20 +283,11 @@ export function SubscriptionsView() {
     }
 
     // Auto-backup to Drive (best-effort) if a backup file has been configured.
-    void autoBackupToDrive(list)
-
-    // Ask any open Calendar page to reload so it reflects changes.
-    try {
-      if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
-        chrome.runtime.sendMessage({ type: 'RELOAD_CALENDAR' })
-      }
-    } catch {
-      // ignore
-    }
+    void autoBackupToDrive()
   }
 
   function remove(id: string) {
-    const current = subscriptionsRef.current
+    const current = getState().subscriptions
     const s = current.find(x => x.id === id)
     if (!s) return
 
@@ -335,7 +301,6 @@ export function SubscriptionsView() {
     const calendarId = s.calendar?.calendarId ?? 'primary'
 
     const nextList = current.filter(x => x.id !== id)
-    subscriptionsRef.current = nextList
     // Avoid triggering syncAll for a deletion (syncAll can't delete events).
     if (calendarAutoSyncAll) {
       lastSyncSignatureRef.current = computeSyncSignature(nextList)
@@ -346,18 +311,14 @@ export function SubscriptionsView() {
     toast.success(t('subscriptions.toastDeleted') ?? 'Suscripción eliminada.')
 
     // Auto-backup to Drive (best-effort) if a backup file has been configured.
-    void autoBackupToDrive(nextList)
+    void autoBackupToDrive()
 
     if (eventId) {
       void (async () => {
         try {
           await deleteCalendarEvent({ calendarId, eventId, interactive: true })
           toast.success(t('subscriptions.calendarEventDeleted') ?? 'Evento eliminado de Google Calendar.')
-          try {
-            if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
-              chrome.runtime.sendMessage({ type: 'RELOAD_CALENDAR' })
-            }
-          } catch {}
+          reloadCalendarTabs()
         } catch (e) {
           toast.error(formatUserError(
             t,
@@ -369,28 +330,6 @@ export function SubscriptionsView() {
     }
   }
 
-  async function deleteSubscriptionNoConfirm(id: string) {
-    const current = subscriptionsRef.current
-    const s = current.find(x => x.id === id)
-    if (!s) return
-
-    const nextList = current.filter(x => x.id !== id)
-    subscriptionsRef.current = nextList
-    if (calendarAutoSyncAll) lastSyncSignatureRef.current = computeSyncSignature(nextList)
-
-    setSubscriptions(nextList)
-    if (editingId === id) resetForm()
-    toast.success(t('subscriptions.toastDeleted') ?? 'Suscripción eliminada.')
-    void autoBackupToDrive(nextList)
-    try {
-      if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
-        chrome.runtime.sendMessage({ type: 'RELOAD_CALENDAR' })
-      }
-    } catch {
-      // ignore
-    }
-  }
-
   const syncSignature = useMemo(() => computeSyncSignature(state.subscriptions), [state.subscriptions])
 
   const lastSyncSignatureRef = useRef(syncSignature)
@@ -398,201 +337,13 @@ export function SubscriptionsView() {
     lastSyncSignatureRef.current = syncSignature
   }, [])
 
-  const syncOne = useCallback(async (
-    id: string,
-    interactive: boolean,
-    opts?: { quiet?: boolean; forceCreate?: boolean },
-  ): Promise<{ ok: boolean; error?: string }> => {
-    try {
-      const current = subscriptionsRef.current
-      const idx = current.findIndex(s => s.id === id)
-      if (idx < 0) return { ok: false, error: 'Subscription not found' }
-      const s = current[idx]
-
-      // Always create/update events in a dedicated calendar. Ensure it exists and persist its id.
-      let ensured = subscriptionsCalendarIdRef.current ?? settingsRef.current.calendarSubscriptionsCalendarId ?? null
-      if (!ensured) {
-        ensured = await ensureSubscriptionsCalendar({ interactive })
-        subscriptionsCalendarIdRef.current = ensured
-        setSettings({
-          ...settingsRef.current,
-          calendarSubscriptionsCalendarId: ensured,
-        })
-      }
-      const targetCalendarId = ensured ?? (s.calendar?.calendarId ?? 'primary')
-
-      const next = nextRenewalDate(s.startDate, s.period, new Date())
-      const startYmd = formatDateYMDLocal(next)
-
-      const rawCur = (s.currency || 'USD').toUpperCase()
-      const shownCurrency = displayMode === 'convertToBase' ? baseCurrency : rawCur
-      const shownAmount = displayMode === 'convertToBase' ? convertCurrencySync(s.price, rawCur, baseCurrency) : s.price
-
-      const detailsLines = [
-        `${t('subscriptions.detailsAmount') ?? 'Importe'}: ${formatCurrency(shownAmount, shownCurrency)}`,
-        `${t('subscriptions.detailsPeriod') ?? 'Periodo'}: ${s.period}`,
-      ]
-      const cats = getSubscriptionCategories(s)
-      if (cats.length) detailsLines.push(`${t('subscriptions.filterCategory') ?? 'Categoría'}: ${cats.join(', ')}`)
-
-      // If an existing event lives in a different calendar, migrate it by deleting the old one
-      // and creating a new event in the target calendar.
-      const existingEventId = s.calendar?.eventId
-      const existingCalendarId = s.calendar?.calendarId
-      const shouldMigrate = Boolean(existingEventId && existingCalendarId && existingCalendarId !== targetCalendarId)
-      if (shouldMigrate) {
-        try {
-          await deleteCalendarEvent({ calendarId: existingCalendarId, eventId: existingEventId!, interactive })
-        } catch {
-          // Best-effort migration. If deletion fails, continue to create the event in the target calendar.
-        }
-      }
-
-      const getStatus = (e: unknown): number | undefined => {
-        if (!e || typeof e !== 'object') return undefined
-        const s = (e as any).status
-        return typeof s === 'number' ? s : undefined
-      }
-
-      const buildUpsertArgs = (calendarId: string, eventId?: string) => {
-        const reminderMethod: 'popup' | 'email' = s.reminder?.enabled
-          ? (s.reminder?.method === 'email' ? 'email' : 'popup')
-          : (settingsRef.current.calendarReminderMethod === 'email' ? 'email' : 'popup')
-
-        const reminderMinutes = (() => {
-          const useCustom = Boolean(s.reminder?.enabled)
-          const days = useCustom
-            ? Math.max(0, Math.trunc(Number(s.reminder?.daysBefore ?? 1)))
-            : Math.max(0, Math.trunc(Number(settingsRef.current.calendarReminderDaysBefore ?? 1)))
-          return (days * 24 * 60)
-        })()
-
-        return {
-          calendarId,
-          eventId,
-          summary: `${s.name} · ${t('subscriptions.renewal') ?? 'Renovación'}`,
-          description: detailsLines.join('\n'),
-          startDateYmd: startYmd,
-          period: s.period,
-          reminderMinutes,
-          reminderMethod,
-          interactive,
-        }
-      }
-
-      let link: Awaited<ReturnType<typeof upsertRecurringAllDayEvent>>
-      let recreated = false
-      try {
-        const eventIdArg = opts?.forceCreate ? undefined : (shouldMigrate ? undefined : s.calendar?.eventId)
-        const upsertArgs = {
-          ...buildUpsertArgs(targetCalendarId, eventIdArg),
-          // Always allow automatic recreation: if PATCH returns 404, create a new event.
-          throwOnMissingEvent: false,
-        }
-        link = await upsertRecurringAllDayEvent(upsertArgs)
-      } catch (e) {
-        const status = getStatus(e)
-        // If it's an auth issue, don't attempt silent recreation here — bubble up so UI can handle auth.
-        if (status === 401 || status === 403) throw e
-
-        // For 404 and other non-auth errors, attempt to recreate the event:
-        // 1) try ensuring the dedicated calendar and create there
-        // 2) fallback to primary
-        try {
-          const ensured = await ensureSubscriptionsCalendar({ interactive })
-          subscriptionsCalendarIdRef.current = ensured
-          setSettings({
-            ...settingsRef.current,
-            calendarSubscriptionsCalendarId: ensured,
-          })
-          link = await upsertRecurringAllDayEvent(buildUpsertArgs(ensured, undefined))
-          recreated = true
-          try { console.debug('Subscriptions: recreated event in ensured calendar', ensured, s.id) } catch {}
-        } catch (err2) {
-          try {
-            link = await upsertRecurringAllDayEvent(buildUpsertArgs('primary', undefined))
-            recreated = true
-            try { console.debug('Subscriptions: recreated event in primary calendar', s.id) } catch {}
-          } catch (err3) {
-            // If recreation also fails, rethrow original error so it's handled below.
-            throw e
-          }
-        }
-      }
-
-      // If the eventId changed compared to previous value, consider it a recreation.
-      if (s.calendar?.eventId && link?.eventId && s.calendar.eventId !== link.eventId) {
-        recreated = true
-        try { console.debug('Subscriptions: detected recreated eventId', s.id, s.calendar.eventId, '->', link.eventId) } catch {}
-      }
-
-      const updated = current.slice()
-      updated[idx] = {
-        ...s,
-        calendar: {
-          ...link,
-          lastError: undefined,
-        },
-      }
-      setSubscriptions(updated)
-      if (recreated) {
-        try { toast.success(t('subscriptions.missingRecreated') ?? 'Evento recreado en Calendar.') } catch {}
-      }
-      return { ok: true }
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e)
-      const current = subscriptionsRef.current
-      const idx = current.findIndex(s => s.id === id)
-      if (idx >= 0) {
-        const s = current[idx]
-        const updated = current.slice()
-        updated[idx] = {
-          ...s,
-          calendar: {
-            ...(s.calendar ?? { calendarId: 'primary' }),
-            lastError: msg,
-            syncedAt: s.calendar?.syncedAt,
-          },
-        }
-        setSubscriptions(updated)
-      }
-      return { ok: false, error: msg }
-    } finally {
-    }
-  }, [baseCurrency, displayMode, setSettings, setSubscriptions, t])
-
-  const syncAll = useCallback(async (interactive: boolean) => {
+  const handleSyncAll = useCallback(async (interactive: boolean) => {
     if (syncBusyAll) return
-    setSyncBusyAll(true)
-    try {
-      const list = subscriptionsRef.current
-      let ok = 0
-      let fail = 0
-      let firstError: string | null = null
-
-      for (const s of list) {
-        const result = await syncOne(s.id, interactive, { quiet: true })
-        if (result.ok) ok += 1
-        else {
-          fail += 1
-          if (!firstError && result.error) firstError = result.error
-        }
-      }
-
-      const baseMsg = t('subscriptions.syncAllDone', { ok, fail }) ?? `Sync: ${ok} ok, ${fail} fail`
-      if (fail > 0) {
-        toast.error(formatUserError(t, firstError ?? '', baseMsg))
-      }
-      else toast.success(baseMsg)
-    } finally {
-      setSyncBusyAll(false)
-      try {
-        if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
-          chrome.runtime.sendMessage({ type: 'RELOAD_CALENDAR' })
-        }
-      } catch {}
-    }
-  }, [syncBusyAll, syncOne, t, toast])
+    const { ok, fail, firstError } = await syncAll(interactive)
+    const summary = t('subscriptions.syncAllDone', { ok, fail }) ?? `Sync: ${ok} ok, ${fail} fail`
+    if (fail > 0) toast.error(formatUserError(t, firstError ?? '', summary))
+    else toast.success(summary)
+  }, [syncAll, syncBusyAll, t, toast])
 
   useEffect(() => {
     if (!calendarAutoSyncAll) {
@@ -602,8 +353,8 @@ export function SubscriptionsView() {
     if (syncBusyAll) return
     if (lastSyncSignatureRef.current === syncSignature) return
     lastSyncSignatureRef.current = syncSignature
-    void syncAll(false)
-  }, [calendarAutoSyncAll, syncAll, syncBusyAll, syncSignature])
+    void handleSyncAll(false)
+  }, [calendarAutoSyncAll, handleSyncAll, syncBusyAll, syncSignature])
 
   const categories = useMemo(() => {
     return language === 'es'
@@ -658,7 +409,7 @@ export function SubscriptionsView() {
         monthlyEqBase,
       }
     })
-  }, [baseCurrency, state.subscriptions])
+  }, [baseCurrency, fxTick, state.subscriptions])
 
   const insights = useMemo(() => {
     const count = state.subscriptions.length
@@ -923,6 +674,75 @@ export function SubscriptionsView() {
     }
   }, [detailSubscription, isModalOpen])
 
+  const renderActions = (s: Subscription) => (
+    <div className="flex flex-none justify-center gap-2">
+      <button
+        type="button"
+        aria-label={`${t('common.edit') ?? 'Editar'}: ${s.name}`}
+        title={t('common.edit') ?? 'Editar'}
+        className="inline-flex items-center justify-center rounded-md bg-amber-600/80 px-2 py-1 text-white hover:bg-amber-500/80"
+        onClick={() => loadForEdit(s)}
+      >
+        <svg viewBox="0 0 24 24" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M12 20h9" />
+          <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4 11.5-11.5z" />
+        </svg>
+      </button>
+      <button
+        type="button"
+        aria-label={`${t('common.delete') ?? 'Eliminar'}: ${s.name}`}
+        title={t('common.delete') ?? 'Eliminar'}
+        className="inline-flex items-center justify-center rounded-md bg-rose-600 px-2 py-1 text-white hover:bg-rose-500"
+        onClick={() => remove(s.id)}
+      >
+        <svg viewBox="0 0 24 24" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M3 6h18" />
+          <path d="M8 6V4h8v2" />
+          <path d="M6 6l1 14h10l1-14" />
+          <path d="M10 11v6" />
+          <path d="M14 11v6" />
+        </svg>
+      </button>
+    </div>
+  )
+
+  /** Same data as a table row, for widths where the table doesn't fit. */
+  const renderSubscriptionCard = (s: typeof sorted[number]) => {
+    const convert = displayMode === 'convertToBase'
+    const amount = convert ? convertCurrencySync(s.price, s.rawCurrency, baseCurrency) : s.price
+    const categoryText = getSubscriptionCategories(s).join(', ') || (t('common.uncategorized') ?? 'Sin categoría')
+
+    return (
+      <li key={s.id} className="flex items-center gap-3 rounded-lg border border-slate-200 p-3 dark:border-slate-800">
+        <button type="button" className="min-w-0 flex-1 text-left" onClick={() => setDetailId(s.id)}>
+          <span className="flex items-center gap-2">
+            <span className="truncate text-sm font-semibold text-slate-900 dark:text-white">{s.name}</span>
+            {s.dueSoon ? (
+              <span className="flex-none rounded-full bg-amber-100 px-2 py-0.5 text-xs font-semibold text-amber-700 dark:bg-amber-900/40 dark:text-amber-200">
+                {t('subscriptions.dueSoon') ?? 'Pronto'}
+              </span>
+            ) : null}
+          </span>
+          <span className="mt-0.5 block text-xs text-slate-600 dark:text-slate-300">
+            {t('subscriptions.columnNext') ?? 'Próximo'}: {s.nextRenewal.toLocaleDateString(localeForLanguage(language))}
+          </span>
+          <span className="mt-0.5 block truncate text-xs text-slate-500 dark:text-slate-400">{categoryText}</span>
+        </button>
+        <div className="flex-none text-right">
+          <div className="text-sm font-semibold text-slate-900 dark:text-white">
+            {formatCurrency(amount, convert ? baseCurrency : s.rawCurrency)}
+          </div>
+          <div className="mb-1.5 text-[11px] text-slate-500 dark:text-slate-400">{periodLabelMap[s.period]}</div>
+          {renderActions(s)}
+        </div>
+      </li>
+    )
+  }
+
+  const emptyListText = hasActiveFilters
+    ? (t('subscriptions.emptyFiltered') ?? 'Sin resultados con los filtros actuales.')
+    : (t('subscriptions.noSubscriptions') ?? 'No hay suscripciones aún.')
+
   const renderSubscriptionRow = (s: typeof sorted[number], keyPrefix?: string) => {
     const shownCurrency = displayMode === 'convertToBase' ? baseCurrency : s.rawCurrency
     const shownAmount = displayMode === 'convertToBase' ? convertCurrencySync(s.price, s.rawCurrency, baseCurrency) : s.price
@@ -951,7 +771,7 @@ export function SubscriptionsView() {
           {formatCurrency(shownAmount, shownCurrency)}
         </td>
         <td className="px-2 py-1.5 whitespace-nowrap text-center text-slate-600 dark:text-slate-300">
-          {new Date(s.startDate).toLocaleDateString(localeForLanguage(language))}
+          {formatStartDate(s.startDate, language)}
         </td>
         <td className="px-2 py-1.5 whitespace-nowrap text-center text-slate-600 dark:text-slate-300">
           {s.nextRenewal.toLocaleDateString(localeForLanguage(language))}
@@ -960,37 +780,7 @@ export function SubscriptionsView() {
           {categoryText || (t('common.uncategorized') ?? 'Sin categoría')}
         </td>
         <td className="py-1.5">
-          <div className="flex flex-wrap justify-center gap-2">
-            <button
-              type="button"
-              aria-label={t('common.edit') ?? 'Editar'}
-              title={t('common.edit') ?? 'Editar'}
-              className="inline-flex items-center justify-center rounded-md bg-amber-600/80 px-2 py-1 text-[11px] font-semibold text-white hover:bg-amber-500/80"
-              onClick={() => loadForEdit(s)}
-            >
-              <svg viewBox="0 0 24 24" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <path d="M12 20h9" />
-                <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4 11.5-11.5z" />
-              </svg>
-              <span className="sr-only">{t('common.edit') ?? 'Editar'}</span>
-            </button>
-            <button
-              type="button"
-              aria-label={t('common.delete') ?? 'Eliminar'}
-              title={t('common.delete') ?? 'Eliminar'}
-              className="inline-flex items-center justify-center rounded-md bg-rose-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-rose-500"
-              onClick={() => remove(s.id)}
-            >
-              <svg viewBox="0 0 24 24" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <path d="M3 6h18" />
-                <path d="M8 6V4h8v2" />
-                <path d="M6 6l1 14h10l1-14" />
-                <path d="M10 11v6" />
-                <path d="M14 11v6" />
-              </svg>
-              <span className="sr-only">{t('common.delete') ?? 'Eliminar'}</span>
-            </button>
-          </div>
+          {renderActions(s)}
         </td>
       </tr>
     )
@@ -1011,7 +801,7 @@ export function SubscriptionsView() {
               type="button"
               className={`inline-flex h-9 w-9 items-center justify-center rounded-md bg-sky-600 text-white hover:bg-sky-500 disabled:opacity-60`}
               disabled={syncBusyAll}
-              onClick={() => syncAll(true)}
+              onClick={() => void handleSyncAll(true)}
               title={t('subscriptions.syncAll') ?? 'Sincronizar todas'}
               aria-label={t('subscriptions.syncAll') ?? 'Sincronizar todas'}
               aria-busy={syncBusyAll}
@@ -1073,6 +863,9 @@ export function SubscriptionsView() {
               <GradientText colors={SUBSCRIPTIONS_TITLE_GRADIENT_COLORS}>{t('subscriptions.insightsTitle') ?? 'Resumen'}</GradientText>
             </div>
             <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">{t('subscriptions.insightsHint', { currency: baseCurrency }) ?? ''}</div>
+            {fxStatus === 'unavailable' ? (
+              <div className="mt-1 text-xs font-semibold text-amber-600 dark:text-amber-400">{t('subscriptions.fxApproximate') ?? 'Sin tipos de cambio actuales: los importes convertidos son aproximados.'}</div>
+            ) : null}
           </div>
           <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">{t('subscriptions.insightsDueWindow', { days: dueWindowDays }) ?? ''}</div>
         </div>
@@ -1080,7 +873,7 @@ export function SubscriptionsView() {
         {state.subscriptions.length === 0 ? (
           <div className="mt-3 text-sm text-slate-500">{t('subscriptions.noSubscriptions') ?? 'No hay suscripciones aún.'}</div>
         ) : (
-          <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="mt-3 grid grid-cols-2 gap-3 lg:grid-cols-4">
             <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/40">
               <div className="text-xs font-bold uppercase tracking-wide text-slate-600 dark:text-slate-300">{t('subscriptions.insightsCount') ?? 'Suscripciones'}</div>
               <div className="mt-1 text-2xl font-black text-slate-900 dark:text-white">{insights.count}</div>
@@ -1245,7 +1038,50 @@ export function SubscriptionsView() {
           </div>
         ) : null}
 
-        <div className="mt-3 overflow-x-auto">
+        <div className="mt-3 md:hidden">
+          <div className="flex items-center gap-2 text-sm">
+            <label className="flex min-w-0 flex-1 items-center gap-2">
+              <span className="flex-none text-slate-500 dark:text-slate-400">{t('subscriptions.sortBy') ?? 'Ordenar por'}</span>
+              <select
+                className="min-w-0 flex-1 rounded-md border border-slate-300 bg-white px-2 py-1.5 dark:border-slate-700 dark:bg-slate-950"
+                value={sort.column}
+                onChange={e => setSort({ column: e.target.value as SortColumn, direction: 'asc' })}
+              >
+                <option value="nextRenewal">{t('subscriptions.columnNext') ?? 'Próximo'}</option>
+                <option value="name">{t('subscriptions.columnName') ?? 'Nombre'}</option>
+                <option value="price">{t('subscriptions.columnPrice') ?? 'Importe'}</option>
+                <option value="startDate">{t('subscriptions.columnStart') ?? 'Inicio'}</option>
+                <option value="category">{t('subscriptions.columnCategory') ?? 'Categoría'}</option>
+              </select>
+            </label>
+            <button
+              type="button"
+              className="flex-none rounded-md border border-slate-300 px-3 py-1.5 font-semibold hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
+              aria-label={t('subscriptions.sortDescending') ?? 'Orden descendente'}
+              aria-pressed={sort.direction === 'desc'}
+              onClick={() => setSort(prev => ({ ...prev, direction: prev.direction === 'asc' ? 'desc' : 'asc' }))}
+            >
+              <span aria-hidden="true">{sort.direction === 'asc' ? '↑' : '↓'}</span>
+            </button>
+          </div>
+
+          {sorted.length === 0 ? (
+            <div className="py-6 text-center text-sm text-slate-500">{emptyListText}</div>
+          ) : groupByCategory ? (
+            groupedByCategory.map(([categoryLabel, list]) => (
+              <section key={categoryLabel} className="mt-3">
+                <div className="text-xs font-bold uppercase tracking-wide text-slate-600 dark:text-slate-200">
+                  {categoryLabel} ({list.length})
+                </div>
+                <ul className="mt-2 space-y-2">{list.map(renderSubscriptionCard)}</ul>
+              </section>
+            ))
+          ) : (
+            <ul className="mt-3 space-y-2">{sorted.map(renderSubscriptionCard)}</ul>
+          )}
+        </div>
+
+        <div className="mt-3 hidden overflow-x-auto md:block">
           <table className="w-full min-w-[700px] table-fixed border-separate border-spacing-0 text-xs">
             <thead>
               <tr className="text-center">
@@ -1273,9 +1109,7 @@ export function SubscriptionsView() {
               {sorted.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="py-6 text-center text-sm text-slate-500">
-                    {hasActiveFilters
-                      ? (t('subscriptions.emptyFiltered') ?? 'Sin resultados con los filtros actuales.')
-                      : (t('subscriptions.noSubscriptions') ?? 'No hay suscripciones aún.')}
+                    {emptyListText}
                   </td>
                 </tr>
               ) : (
@@ -1552,7 +1386,7 @@ export function SubscriptionsView() {
                       {t('subscriptions.startLabel') ?? 'Inicio'}
                     </div>
                     <div className="mt-1 text-sm font-bold text-slate-900 dark:text-white">
-                      {new Date(detailSubscription.startDate).toLocaleDateString(localeForLanguage(language))}
+                      {formatStartDate(detailSubscription.startDate, language)}
                     </div>
                   </div>
                   <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/40">
@@ -1629,79 +1463,6 @@ export function SubscriptionsView() {
                     <path d="M14 11v6" />
                   </svg>
                   {t('common.delete') ?? 'Eliminar'}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      ) : null}
-      {missingEvent ? (
-        <div className="fixed inset-0 z-50">
-          <div className="absolute inset-0 bg-slate-950/50" onClick={() => setMissingEvent(null)} />
-          <div className="relative mx-auto w-full max-w-2xl px-4 py-6">
-            <div role="dialog" aria-modal="true" className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-              <div className="text-base font-extrabold text-slate-700 dark:text-slate-200 sm:text-lg">
-                {t('subscriptions.missingTitle') ?? 'Evento no encontrado'}
-              </div>
-              <div className="mt-2 text-sm text-slate-500 dark:text-slate-400">
-                {t('subscriptions.missingBody', { name: missingEvent.name }) ?? `El evento asociado a “${missingEvent.name}” no existe en Google Calendar.`}
-              </div>
-              <div className="mt-4 flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  className="rounded-md bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-500"
-                  onClick={async () => {
-                    const id = missingEvent.id
-                    setMissingEvent(null)
-                    // Recreate the event by forcing creation (ignore old eventId)
-                    const res = await syncOne(id, true, { forceCreate: true })
-                    if (res.ok) toast.success(t('subscriptions.missingRecreated') ?? 'Evento recreado en Calendar.')
-                    else toast.error(formatUserError(
-                      t,
-                      res.error ?? '',
-                      t('subscriptions.syncFailed') ?? 'Error al sincronizar.',
-                    ))
-                  }}
-                >
-                  {t('subscriptions.missingActionRecreate') ?? 'Recrear evento'}
-                </button>
-
-                <button
-                  type="button"
-                  className="rounded-md bg-rose-600 px-4 py-2 text-sm font-semibold text-white hover:bg-rose-500"
-                  onClick={async () => {
-                    const id = missingEvent.id
-                    setMissingEvent(null)
-                    await deleteSubscriptionNoConfirm(id)
-                  }}
-                >
-                  {t('subscriptions.missingActionDelete') ?? 'Eliminar suscripción'}
-                </button>
-
-                <button
-                  type="button"
-                  className="rounded-md border border-slate-300 px-4 py-2 text-sm font-semibold hover:bg-slate-100"
-                  onClick={() => {
-                    // Clear the missing marker so the UI stops showing an error
-                    const cur = subscriptionsRef.current
-                    const idx = cur.findIndex(s => s.id === missingEvent.id)
-                    if (idx >= 0) {
-                      const s = cur[idx]
-                      const updated = cur.slice()
-                      updated[idx] = {
-                        ...s,
-                        calendar: {
-                          ...(s.calendar ?? { calendarId: 'primary' }),
-                          lastError: undefined,
-                          syncedAt: s.calendar?.syncedAt,
-                        },
-                      }
-                      setSubscriptions(updated)
-                    }
-                    setMissingEvent(null)
-                  }}
-                >
-                  {t('subscriptions.missingActionIgnore') ?? 'Ignorar'}
                 </button>
               </div>
             </div>

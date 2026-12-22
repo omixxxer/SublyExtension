@@ -30,11 +30,11 @@ Compress-Archive -Path .\dist-ext\* -DestinationPath .\$zipName -Force
 
 ### Host permissions
 
-- `https://calendar.google.com/*`: optional content script that shows a small “Subly” button on Google Calendar to open the Side Panel.
+- `https://calendar.google.com/*`: content script that shows a small “Subly” button on Google Calendar to open the Side Panel (can be turned off), and refreshes the page after a sync unless the user is editing an event.
 - `https://www.googleapis.com/calendar/v3/*`: optional Google Calendar sync (create/update/delete events).
 - `https://www.googleapis.com/drive/v3/*` and `https://www.googleapis.com/upload/drive/v3/*`: optional Google Drive backup to the user’s `appDataFolder`.
-- `https://oauth2.googleapis.com/*`: optional OAuth token revocation when the user disconnects Google.
-- `https://api.exchangerate.host/*` and `https://open.er-api.com/*`: fetch currency exchange rates for totals/charts.
+- `https://oauth2.googleapis.com/revoke`: optional OAuth token revocation when the user disconnects Google.
+- `https://open.er-api.com/*`: fetch currency exchange rates for totals/charts. Its terms require the “Rates By Exchange Rate API” link shown at the bottom of the app.
 
 ## Data usage summary (copy for CWS)
 
@@ -45,6 +45,8 @@ Compress-Archive -Path .\dist-ext\* -DestinationPath .\$zipName -Force
 
 ## Notes for review
 
-- Google features are user-initiated (Sync / Backup / Restore) and can be disabled.
+- Calendar sync is user-initiated. Automatic sync is off by default on new installations and can be turned on in Settings; users of earlier versions keep their setting.
+- Drive backup starts only when the user chooses “Save backup”; after that it is updated when subscriptions change.
+- `PRIVACY.md` is the source of the policy. Keep `public/PRIVACY.md`, `docs/PRIVACY.md` and `docs/PRIVACY.html` in step with it (a test checks the first two).
 - The floating Google Calendar button can be disabled from Settings.
 - Privacy policy shipped inside the extension: `PRIVACY.md` (also host a public URL for the store listing).

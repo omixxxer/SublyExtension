@@ -24,12 +24,12 @@ function createToastId() {
 function classForType(type: ToastType) {
   switch (type) {
     case 'success':
-      return 'bg-emerald-600/60 text-white'
+      return 'bg-emerald-700/95 text-white'
     case 'error':
-      return 'bg-rose-600/60 text-white'
+      return 'bg-rose-700/95 text-white'
     case 'info':
     default:
-      return 'bg-slate-900/60 text-white dark:bg-slate-950/60'
+      return 'bg-slate-900/95 text-white dark:bg-slate-800/95'
   }
 }
 
@@ -55,7 +55,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
       return [...trimmed, next]
     })
 
-    const durationMs = opts?.durationMs ?? 3200
+    const durationMs = opts?.durationMs ?? (type === 'error' ? 8000 : 3200)
     timeoutsRef.current[id] = window.setTimeout(() => remove(id), durationMs)
   }, [remove])
 

@@ -178,20 +178,43 @@
   border-radius: 999px;
   background: currentColor;
   color: var(--pill-text);
+  transition: transform 0.2s ease;
 }
 
+.mobile-menu-button[aria-expanded='true'] .hamburger-line:first-child {
+  transform: translateX(10px) rotate(45deg);
+}
+
+.mobile-menu-button[aria-expanded='true'] .hamburger-line:last-child {
+  transform: translateX(-10px) rotate(-45deg);
+}
+
+/* Floats over the page so that, while closed, it takes no space. */
 .mobile-menu-popover {
-  max-width: 48rem;
-  margin: 8px auto 0;
+  position: absolute;
+  top: 100%;
+  left: 12px;
+  right: 12px;
   padding: 8px;
+
+  visibility: hidden;
+  opacity: 0;
+  transform: translateY(8px);
+  transition: opacity 0.2s ease, transform 0.2s ease, visibility 0.2s;
 
   border-radius: 18px;
   border: 1px solid transparent;
   background:
-    linear-gradient(180deg, rgba(2, 6, 23, 0.7), rgba(2, 6, 23, 0.9)) padding-box,
+    linear-gradient(180deg, rgba(2, 6, 23, 0.92), rgba(2, 6, 23, 0.97)) padding-box,
     linear-gradient(90deg, var(--subly-1), var(--subly-2), var(--subly-3)) border-box;
   backdrop-filter: blur(10px);
   box-shadow: 0 16px 45px rgba(2, 6, 23, 0.28);
+}
+
+.mobile-menu-popover.is-open {
+  visibility: visible;
+  opacity: 1;
+  transform: none;
 }
 
 :where(.dark) .mobile-menu-popover {
@@ -245,8 +268,7 @@
   }
 
   .mobile-menu-popover {
-    margin: 8px 12px 0;
-    max-width: unset;
+    display: block;
   }
 }
 

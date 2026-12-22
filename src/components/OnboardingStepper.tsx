@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import Stepper, { Step } from './Stepper'
 import { useStore } from '../store'
+import { formatYmdLocal } from '../lib/renewals'
 import LogoLoop from './ui/LogoLoop'
 import { useI18n } from '../lib/i18n'
 import TextType from './ui/TextType'
@@ -12,7 +13,7 @@ import type { Period } from '../lib/types'
 export function OnboardingStepper() {
   const { state, setSettings, ready } = useStore()
   const navigate = useNavigate()
-  const { t } = useI18n()
+  const { t, language } = useI18n()
 
   const [previewChartIndex, setPreviewChartIndex] = useState(0)
   const [previewPaused, setPreviewPaused] = useState(false)
@@ -101,7 +102,7 @@ export function OnboardingStepper() {
   const [exampleName, setExampleName] = useState('Netflix')
   const [examplePrice, setExamplePrice] = useState('12.99')
   const [examplePeriod, setExamplePeriod] = useState<Period>('monthly')
-  const [exampleStartDate, setExampleStartDate] = useState(() => new Date().toISOString().slice(0, 10))
+  const [exampleStartDate, setExampleStartDate] = useState(() => formatYmdLocal(new Date()))
   const [exampleCreated, setExampleCreated] = useState(false)
 
   const canCreateExample = useMemo(() => {
@@ -125,17 +126,18 @@ export function OnboardingStepper() {
     return {
       currency,
       trend: {
-        labels: ['Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul'],
+        labels: [1, 2, 3, 4, 5, 6].map(month =>
+          new Date(2026, month, 1).toLocaleString(language === 'es' ? 'es-ES' : 'en-US', { month: 'short' })),
         values: [12.99, 14.49, 13.75, 16.2, 15.6, 18.1],
       },
       categories: [
         { label: 'Streaming', value: 38, className: 'text-violet-500' },
-        { label: 'Productividad', value: 26, className: 'text-sky-500' },
-        { label: 'Música', value: 18, className: 'text-rose-500' },
-        { label: 'Gaming', value: 12, className: 'text-emerald-500' },
+        { label: t('onboarding.previewProductivity') ?? 'Productividad', value: 26, className: 'text-sky-500' },
+        { label: t('onboarding.previewMusic') ?? 'Música', value: 18, className: 'text-rose-500' },
+        { label: t('onboarding.previewGames') ?? 'Juegos', value: 12, className: 'text-emerald-500' },
       ],
     }
-  }, [state.settings.baseCurrency])
+  }, [language, state.settings.baseCurrency, t])
 
   if (!isOpen) return null
 
@@ -148,6 +150,8 @@ export function OnboardingStepper() {
       modalDescription={modalDescription}
       backButtonText={t('onboarding.back') ?? 'Atrás'}
       nextButtonText={t('onboarding.next') ?? 'Continuar'}
+      completeButtonText={t('onboarding.complete') ?? 'Empezar'}
+      closeLabel={t('common.close') ?? 'Cerrar'}
       onFinalStepCompleted={complete}
       initialStep={1}
       disableStepIndicators={false}
@@ -194,7 +198,7 @@ export function OnboardingStepper() {
               </svg>
             </span>
             <span>
-              <span className="sr-only">Consejo: </span>
+              <span className="sr-only">{t('onboarding.tipLabel') ?? 'Consejo'}: </span>
               {t('onboarding.step1Tip') ?? 'Consejo: puedes cerrar este asistente (×) y volver luego desde Ajustes.'}
             </span>
           </div>
@@ -342,7 +346,7 @@ export function OnboardingStepper() {
               </svg>
             </span>
             <span>
-              <span className="sr-only">Consejo: </span>
+              <span className="sr-only">{t('onboarding.tipLabel') ?? 'Consejo'}: </span>
               {exampleCreated
                 ? (t('onboarding.step2MiniFormCreated') ?? 'Listo. Así quedaría al guardarla (previsualización).')
                 : (t('onboarding.step2MiniFormHelp') ?? 'Previsualización: no se guardará nada.')}
@@ -417,14 +421,14 @@ export function OnboardingStepper() {
                 values={previewExample.trend.values}
                 height={210}
                 formatValue={(v) => formatCurrency(v, previewExample.currency)}
-                ariaLabel="Gasto mensual (ejemplo)"
+                ariaLabel={t('onboarding.previewChartTrendTitle') ?? 'Evolución mensual'}
               />
             ) : (
               <SimplePieChart
                 segments={previewExample.categories}
                 formatValue={(v) => formatCurrency(v, previewExample.currency)}
                 size={260}
-                ariaLabel="Distribución por categoría (ejemplo)"
+                ariaLabel={t('onboarding.previewChartCategoriesTitle') ?? 'Por categoría'}
               />
             )}
           </div>

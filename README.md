@@ -9,8 +9,7 @@ Chrome Extension (Manifest V3) with a Side Panel app to manage subscriptions whi
   - Subscriptions list + add/edit form
   - Calendar view (agenda of upcoming renewals + Google Calendar sync)
 - Optional Google integrations:
-- Optional Google integrations:
-  - Google Calendar sync creates/updates/recreates/migrates (and, if requested, deletes) recurring all-day events for renewals. Subly uses a dedicated calendar by default; automatic sync may be enabled by default and can be disabled in Settings.
+  - Google Calendar sync creates/updates/recreates/migrates (and, if requested, deletes) recurring all-day events for renewals. Subly uses a dedicated calendar by default; automatic sync is off by default on new installations and can be turned on in Settings.
   - Google Drive backup stores a JSON snapshot in `appDataFolder` (used for save/restore)
 - Content script on `https://calendar.google.com/*` adds a small floating button "Subly" to open the Side Panel.
 

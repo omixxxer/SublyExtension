@@ -4,12 +4,14 @@ import { MAJOR_CURRENCIES } from '../lib/types'
 import { useI18n } from '../lib/i18n'
 import { useToast } from '../components/Toast'
 import { logger } from '../lib/logger'
-import { driveLoadAppStateJson, driveSaveAppStateJson } from '../lib/googleDrive'
+import { DriveBackupExistsError, driveLoadAppStateJson, driveSaveAppStateJson } from '../lib/googleDrive'
+import { reloadCalendarTabs } from '../lib/calendarTabs'
 import { deleteSubscriptionsCalendar } from '../lib/googleCalendar'
-import { DEFAULT_SETTINGS, normalizeState } from '../lib/storage'
+import { DEFAULT_SETTINGS, parseBackup } from '../lib/storage'
 import { disconnectGoogle } from '../lib/googleAuth'
 import { formatUserError } from '../lib/userErrors'
 import GradientText from '../components/ui/GradientText'
+import { ConfirmDialog, type ConfirmDialogProps } from '../components/ConfirmDialog'
 import { ImportExport } from '../components/ImportExport'
 
 function SettingsCard({
@@ -138,64 +140,11 @@ function SettingsGroup({
 }
 
 export function Settings() {
-  const { state, setSettings, setSubscriptions } = useStore()
+  const { state, setSettings, setSubscriptions, getState, updateSettings, replaceState } = useStore()
   const { t, language } = useI18n()
   const toast = useToast()
 
-  const [confirmState, setConfirmState] = useState<{
-    open: boolean
-    title?: string
-    message?: string
-    confirmLabel?: string
-    onConfirm?: () => void
-  }>({ open: false })
-
-  function openConfirm(opts: { title?: string; message?: string; confirmLabel?: string; onConfirm?: () => void }) {
-    setConfirmState({ open: true, ...opts })
-  }
-
-  function closeConfirm() {
-    setConfirmState({ open: false })
-  }
-
-  function ConfirmModal() {
-    if (!confirmState.open) return null
-    return (
-      <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
-        <div className="max-w-lg rounded-lg bg-slate-900 p-6">
-          <div className="text-lg font-semibold text-slate-100">{confirmState.title}</div>
-          <div className="mt-3 text-sm text-slate-300">{confirmState.message}</div>
-          <div className="mt-6 flex justify-end gap-3">
-            <button
-              type="button"
-              className="rounded-md bg-slate-700 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-600"
-              onClick={() => {
-                closeConfirm()
-              }}
-            >
-              {t('common.cancel') ?? 'Cancelar'}
-            </button>
-            <button
-              type="button"
-              className="rounded-md bg-rose-600 px-4 py-2 text-sm font-semibold text-white hover:bg-rose-500"
-              onClick={() => {
-                try {
-                  confirmState.onConfirm && confirmState.onConfirm()
-                } catch (e) {
-                  logger.warn('Confirm button onClick raised error', {
-                    context: 'ConfirmModal',
-                    error: e,
-                  })
-                }
-              }}
-            >
-              {confirmState.confirmLabel ?? (t('common.confirm') ?? 'Confirmar')}
-            </button>
-          </div>
-        </div>
-      </div>
-    )
-  }
+  const [confirm, setConfirm] = useState<Omit<ConfirmDialogProps, 'onClose'> | null>(null)
 
   const [driveBusy, setDriveBusy] = useState<null | 'save' | 'restore'>(null)
   const [feedbackText, setFeedbackText] = useState('')
@@ -332,25 +281,33 @@ export function Settings() {
 
   const calendarHref = 'https://calendar.google.com/calendar/u/0/r'
 
-  async function saveBackupToDrive() {
+  async function saveBackupToDrive(overwrite = false) {
     if (driveBusy) return
     setDriveBusy('save')
     try {
-      const payload = JSON.stringify({ version: 1, savedAt: new Date().toISOString(), state }, null, 2)
       const result = await driveSaveAppStateJson({
-        json: payload,
-        fileId: state.settings.driveBackupFileId,
+        getJson: () => JSON.stringify({ version: 1, savedAt: new Date().toISOString(), state: getState() }, null, 2),
+        fileId: getState().settings.driveBackupFileId,
         interactive: true,
+        overwrite,
       })
 
-      setSettings({
-        ...state.settings,
+      updateSettings({
         driveBackupFileId: result.fileId,
         driveLastBackupAt: result.modifiedTime ?? new Date().toISOString(),
       })
 
       toast.success(t('drive.backupSaved') ?? 'Copia guardada en Google Drive.')
     } catch (e) {
+      if (e instanceof DriveBackupExistsError) {
+        const date = e.modifiedTime ? new Date(e.modifiedTime).toLocaleString(language) : '?'
+        setConfirm({
+          title: t('drive.overwriteTitle') ?? 'Ya hay una copia en Drive',
+          message: t('drive.overwriteConfirm', { date }) ?? '',
+          onConfirm: () => saveBackupToDrive(true),
+        })
+        return
+      }
       toast.error(formatUserError(
         t,
         e,
@@ -365,10 +322,9 @@ export function Settings() {
     if (driveBusy) return
     const confirmText = t('drive.restoreConfirm') ?? 'Esto reemplazará tus datos locales con los de Drive. ¿Continuar?'
 
-    openConfirm({
+    setConfirm({
       title: t('drive.restoreTitle') ?? 'Restaurar desde Drive',
       message: confirmText,
-      confirmLabel: t('common.confirm') ?? 'Confirmar',
       onConfirm: async () => {
         setDriveBusy('restore')
         try {
@@ -377,21 +333,14 @@ export function Settings() {
             interactive: true,
           })
 
-          let parsed: unknown
-          try {
-            parsed = JSON.parse(loaded.jsonText)
-          } catch {
-            throw new Error('Invalid JSON in Drive backup file.')
-          }
-
-          const rawState = parsed && typeof parsed === 'object' && 'state' in (parsed as any) ? (parsed as any).state : parsed
-          const normalized = normalizeState(rawState as any)
-
-          setSubscriptions(normalized.subscriptions)
-          setSettings({
-            ...normalized.settings,
-            driveBackupFileId: loaded.fileId,
-            driveLastBackupAt: loaded.modifiedTime ?? new Date().toISOString(),
+          const restored = parseBackup(loaded.jsonText)
+          replaceState({
+            ...restored,
+            settings: {
+              ...restored.settings,
+              driveBackupFileId: loaded.fileId,
+              driveLastBackupAt: loaded.modifiedTime ?? new Date().toISOString(),
+            },
           })
 
           toast.success(t('drive.backupRestored') ?? 'Datos restaurados desde Google Drive.')
@@ -403,7 +352,6 @@ export function Settings() {
           ))
         } finally {
           setDriveBusy(null)
-          closeConfirm()
         }
       },
     })
@@ -413,16 +361,14 @@ export function Settings() {
     const confirmText = t('settings.googleDisconnectConfirm') ??
       'Esto desconectará Subly de tu cuenta de Google en este navegador. ¿Continuar?'
 
-    openConfirm({
+    setConfirm({
       title: t('settings.googleDisconnectTitle') ?? 'Desconectar Google',
       message: confirmText,
-      confirmLabel: t('common.confirm') ?? 'Confirmar',
       onConfirm: async () => {
         try {
           const res = await disconnectGoogle({ interactive: false })
           if (!res.hadToken) {
             toast.info(t('settings.googleDisconnectNoToken') ?? 'No hay sesión activa que desconectar.')
-            closeConfirm()
             return
           }
           toast.success(t('settings.googleDisconnectDone') ?? 'Desconectado. La próxima vez se pedirán permisos de nuevo.')
@@ -432,8 +378,6 @@ export function Settings() {
             e,
             t('settings.googleDisconnectFailed') ?? 'No se pudo desconectar.',
           ))
-        } finally {
-          closeConfirm()
         }
       },
     })
@@ -443,23 +387,15 @@ export function Settings() {
     const confirmText = t('settings.resetLocalConfirm') ??
       'Esto borrará tus datos locales (suscripciones y ajustes) en este dispositivo. ¿Continuar?'
 
-    openConfirm({
+    setConfirm({
       title: t('settings.resetLocalTitle') ?? 'Borrar datos locales',
       message: confirmText,
-      confirmLabel: t('common.confirm') ?? 'Confirmar',
       onConfirm: () => {
-        setSubscriptions([])
-        setSettings({
-          ...DEFAULT_SETTINGS,
-          language: state.settings.language,
+        replaceState({
+          subscriptions: [],
+          settings: { ...DEFAULT_SETTINGS, language: state.settings.language },
         })
         toast.success(t('settings.resetLocalDone') ?? 'Datos locales borrados.')
-        try {
-          if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
-            chrome.runtime.sendMessage({ type: 'RELOAD_CALENDAR' })
-          }
-        } catch {}
-        closeConfirm()
       },
     })
   }
@@ -474,41 +410,26 @@ export function Settings() {
     const confirmText = t('settings.deleteCalendarConfirm') ??
       'Se eliminará el calendario y todos los eventos que Subly creó en él. Esta acción no se puede deshacer. ¿Continuar?'
 
-    openConfirm({
+    setConfirm({
       title: t('settings.deleteCalendarTitle') ?? 'Eliminar calendario dedicado',
       message: confirmText,
-      confirmLabel: t('common.confirm') ?? 'Confirmar',
       onConfirm: async () => {
         try {
           await deleteSubscriptionsCalendar({ calendarId: calId, interactive: true })
 
           // Clear references to calendar/events in local subscriptions and settings.
-          const cleaned = state.subscriptions.map(s => ({ ...s, calendar: undefined }))
+          const cleaned = getState().subscriptions.map(s => ({ ...s, calendar: undefined }))
           setSubscriptions(cleaned)
-          setSettings({
-            ...state.settings,
-            calendarSubscriptionsCalendarId: undefined,
-          })
+          updateSettings({ calendarSubscriptionsCalendarId: undefined })
 
           toast.success(t('settings.deleteCalendarDone') ?? 'Calendario dedicado eliminado.')
-          try {
-            if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
-              chrome.runtime.sendMessage({ type: 'RELOAD_CALENDAR' })
-            }
-          } catch (e) {
-            logger.debug('Failed to send RELOAD_CALENDAR message to background', {
-              context: 'deleteSubscriptionsCalendar',
-              error: e,
-            })
-          }
+          reloadCalendarTabs()
         } catch (e) {
           toast.error(formatUserError(
             t,
             e,
             t('settings.deleteCalendarFailed') ?? 'No se pudo eliminar el calendario dedicado.',
           ))
-        } finally {
-          closeConfirm()
         }
       },
     })
@@ -516,7 +437,7 @@ export function Settings() {
 
   return (
     <div className="space-y-4">
-      <ConfirmModal />
+      {confirm ? <ConfirmDialog {...confirm} onClose={() => setConfirm(null)} /> : null}
       <SettingsGroup
         title={t('settings.groupGeneral') ?? 'General'}
         gradientColors={['#E2E8F0', '#94A3B8', '#A78BFA']}
@@ -608,7 +529,7 @@ export function Settings() {
               />
               <div className="min-w-0">
                 <div className="text-sm font-semibold text-slate-200">{t('settings.calendarAutoSyncAllLabel') ?? 'Auto-sync de suscripciones'}</div>
-                <div className="mt-1 text-xs text-slate-400">{t('settings.calendarAutoSyncAllHint') ?? 'Al guardar cambios en Suscripciones, se intentará sincronizar automáticamente (si ya diste permiso).'}</div>
+                <div className="mt-1 text-xs text-slate-400">{t('settings.calendarAutoSyncAllHint') ?? 'Al guardar una suscripción, su evento se actualiza en Google Calendar. La primera vez, Google te pedirá permiso. Si está desactivado, usa «Sync todas» para enviar los cambios.'}</div>
               </div>
             </label>
 
@@ -744,7 +665,7 @@ export function Settings() {
             <button
               type="button"
               className="rounded-md bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-500 disabled:opacity-60"
-              onClick={saveBackupToDrive}
+              onClick={() => void saveBackupToDrive()}
               disabled={driveBusy !== null}
             >
               {driveBusy === 'save' ? (t('drive.saving') ?? 'Guardando…') : (t('drive.save') ?? 'Guardar copia')}
@@ -872,7 +793,9 @@ export function Settings() {
             </div>
             <div className="flex items-center justify-between gap-2 rounded-md border border-white/10 bg-slate-950/40 px-3 py-2">
               <div className="text-xs font-semibold text-slate-200">{t('settings.helpStatusDedicated') ?? 'Calendario dedicado'}</div>
-              <div className="text-xs font-semibold text-emerald-300">{t('common.on') ?? 'ON'}</div>
+              <div className={state.settings.calendarSubscriptionsCalendarId ? 'text-xs font-semibold text-emerald-300' : 'text-xs font-semibold text-slate-400'}>
+                {state.settings.calendarSubscriptionsCalendarId ? (t('common.on') ?? 'ON') : (t('common.off') ?? 'OFF')}
+              </div>
             </div>
             <div className="flex items-center justify-between gap-2 rounded-md border border-white/10 bg-slate-950/40 px-3 py-2">
               <div className="text-xs font-semibold text-slate-200">{t('settings.helpStatusFloating') ?? 'Botón flotante'}</div>

@@ -28,7 +28,7 @@ export function formatCurrency(amount: number, currencyCodeOrSymbol: string) {
 }
 
 // --- Exchange rates fetching + caching ---
-// Defaults to exchangerate.host (/latest). You can override with env vars.
+// Defaults to open.er-api.com, whose terms require the attribution link shown in App.tsx. You can override with env vars.
 type RatesMap = Record<string, number>
 
 const FX_CACHE_PREFIX = 'fx_rates_'
@@ -146,7 +146,7 @@ async function fetchRatesFromApi(base: string): Promise<RatesMap | null> {
 
   const providers = envUrl && envUrl.length > 0
     ? [envUrl]
-    : ['https://api.exchangerate.host/latest', 'https://open.er-api.com/v6/latest/']
+    : ['https://open.er-api.com/v6/latest/']
 
   for (const baseUrl of providers) {
     const { url, headers, isLive } = buildProviderUrl(baseUrl)
@@ -240,6 +240,20 @@ export async function convertCurrencyAsync(amount: number, from: string, to: str
   return convertCurrencySync(amount, from, to)
 }
 
+// Units per 1 EUR on 2026-12-22 (open.er-api.com). Must cover every MAJOR_CURRENCIES code.
+export const APPROXIMATE_RATES_PER_EUR: Record<string, number> = {
+  EUR: 1,
+  USD: 1.07,
+  GBP: 0.837,
+  JPY: 173,
+  AUD: 1.65,
+  CAD: 1.54,
+  CHF: 0.927,
+  CNY: 7.18,
+  MXN: 21.4,
+  BRL: 6.07,
+}
+
 // Synchronous conversion using cached rates if available (no network). Returns a fallback if none.
 export function convertCurrencySync(amount: number, from: string, to: string): number {
   const f = symbolToCurrencyCode(from)
@@ -258,15 +272,14 @@ export function convertCurrencySync(amount: number, from: string, to: string): n
     }
   }
 
-  // Fallback: base rates relative to EUR (best-effort only)
-  const fallbackRates: Record<string, number> = {
-    EUR: 1,
-    USD: 1.05,
-    GBP: 0.88,
-    CAD: 1.42,
+  // No real rates yet: approximate with fixed ones. The UI says so (see useFxRates).
+  const fromRate = APPROXIMATE_RATES_PER_EUR[f]
+  const toRate = APPROXIMATE_RATES_PER_EUR[t]
+  if (!fromRate || !toRate) {
+    // Treating an unknown currency as 1:1 would silently corrupt totals.
+    logger.warn('No exchange rate available; amount left out', { context: 'convertCurrencySync', details: { from: f, to: t } })
+    return 0
   }
-  const fromRate = fallbackRates[f] ?? 1
-  const toRate = fallbackRates[t] ?? 1
   const inEur = amount / fromRate
   return inEur * toRate
 }

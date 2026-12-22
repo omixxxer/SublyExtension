@@ -5,6 +5,7 @@ type ErrorBoundaryProps = {
   title?: string
   message?: string
   resetLabel?: string
+  reloadLabel?: string
   resetKey?: string
   onError?: (error: Error, info: React.ErrorInfo) => void
 }
@@ -58,7 +59,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
             onClick={() => window.location.reload()}
             className="rounded-lg border border-slate-200 px-3 py-1.5 text-sm font-semibold text-slate-900 hover:bg-slate-100 dark:border-slate-800 dark:text-white dark:hover:bg-slate-900"
           >
-            Reload
+            {this.props.reloadLabel ?? 'Reload'}
           </button>
         </div>
       </div>

@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useMemo } from 'react'
 import { Link } from 'react-router-dom'
 import type { Subscription } from '../lib/types'
-import { nextRenewalDate } from '../lib/storage'
-import { ensureSubscriptionsCalendar, formatDateYMDLocal, upsertRecurringAllDayEvent, deleteCalendarEvent } from '../lib/googleCalendar'
-import { convertCurrencySync, formatCurrency, getRates } from '../lib/money'
+import { chargesInRange, formatYmdLocal, startOfDay } from '../lib/renewals'
+import { useCalendarSync } from '../lib/useCalendarSync'
+import { formatUserError } from '../lib/userErrors'
+import { convertCurrencySync, formatCurrency } from '../lib/money'
+import { useFxRates } from '../lib/useFxRates'
 import { useStore } from '../store'
 import { useI18n } from '../lib/i18n'
 import { useToast } from '../components/Toast'
@@ -58,33 +60,12 @@ function StatusIcon({ kind }: { kind: 'synced' | 'notSynced' | 'error' }) {
   )
 }
 
-function periodMonths(s: Subscription) {
-  return s.period === 'monthly' ? 1 : s.period === 'quarterly' ? 3 : s.period === 'semiannual' ? 6 : 12
-}
-
-function addMonths(date: Date, months: number) {
-  const copy = new Date(date)
-  copy.setMonth(copy.getMonth() + months)
-  return copy
-}
-
-function startOfDay(d: Date) {
-  return new Date(d.getFullYear(), d.getMonth(), d.getDate())
-}
-
 function isSameDay(a: Date, b: Date) {
   return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate()
 }
 
-function ymdKey(d: Date) {
-  const y = d.getFullYear()
-  const m = String(d.getMonth() + 1).padStart(2, '0')
-  const day = String(d.getDate()).padStart(2, '0')
-  return `${y}-${m}-${day}`
-}
-
 export function Calendar() {
-  const { state, setSubscriptions, setSettings, ready } = useStore()
+  const { state, ready } = useStore()
   const toast = useToast()
   const { t, language } = useI18n()
 
@@ -100,41 +81,7 @@ export function Calendar() {
   const displayMode = state.settings.currencyDisplayMode ?? 'original'
   const baseCurrency = (state.settings.baseCurrency || 'USD').toUpperCase()
 
-  const settingsRef = useRef(state.settings)
-  useEffect(() => {
-    settingsRef.current = state.settings
-  }, [state.settings])
-
-  const subscriptionsRef = useRef<Subscription[]>(state.subscriptions)
-  useEffect(() => {
-    subscriptionsRef.current = state.subscriptions
-  }, [state.subscriptions])
-
-  const [fxTick, setFxTick] = useState(0)
-  const [fxStatus, setFxStatus] = useState<'idle' | 'loading' | 'ready' | 'unavailable'>('idle')
-
-  useEffect(() => {
-    if (displayMode !== 'convertToBase') return
-    let cancelled = false
-    setFxStatus('loading')
-    void (async () => {
-      const rates = await getRates(baseCurrency)
-      if (cancelled) return
-      if (rates) {
-        setFxStatus('ready')
-        setFxTick(x => x + 1)
-      } else {
-        setFxStatus('unavailable')
-      }
-    })()
-    return () => {
-      cancelled = true
-    }
-  }, [baseCurrency, displayMode])
-
-  useEffect(() => {
-    if (displayMode !== 'convertToBase') setFxStatus('idle')
-  }, [displayMode])
+  const { fxStatus, fxTick } = useFxRates(baseCurrency, displayMode === 'convertToBase')
 
   const windowDays = 30
   const from = useMemo(() => startOfDay(new Date()), [])
@@ -148,11 +95,8 @@ export function Calendar() {
   const agendaGroups = useMemo(() => {
     const items: Array<{ date: Date; ymd: string; s: Subscription }> = []
     for (const s of state.subscriptions) {
-      const step = periodMonths(s)
-      let cursor = nextRenewalDate(s.startDate, s.period, from)
-      while (cursor.getTime() <= to.getTime()) {
-        items.push({ date: new Date(cursor), ymd: ymdKey(cursor), s })
-        cursor = addMonths(cursor, step)
+      for (const date of chargesInRange(s.startDate, s.period, from, to)) {
+        items.push({ date, ymd: formatYmdLocal(date), s })
       }
     }
 
@@ -173,172 +117,15 @@ export function Calendar() {
     return Array.from(map.values()).sort((a, b) => a.date.getTime() - b.date.getTime())
   }, [baseCurrency, displayMode, fxTick, from, state.subscriptions, to])
 
-  const [syncBusy, setSyncBusy] = useState(false)
-  const [syncProgress, setSyncProgress] = useState<{ ok: number; fail: number; total: number } | null>(null)
+  const { syncAll, progress: syncProgress } = useCalendarSync()
+  const syncBusy = syncProgress !== null
 
-  const syncAll = async (interactive: boolean) => {
+  const handleSyncAll = async () => {
     if (syncBusy) return
-    if (subscriptionsRef.current.length === 0) {
-      toast.info(t('calendar.emptyHint') ?? 'Añade suscripciones para ver tu agenda.')
-      return
-    }
-
-    setSyncBusy(true)
-    setSyncProgress({ ok: 0, fail: 0, total: subscriptionsRef.current.length })
-
-    try {
-      // Always use a dedicated calendar for events. Ensure it exists and store its id.
-      let ensuredCalendarId: string | null = settingsRef.current.calendarSubscriptionsCalendarId ?? null
-      if (!ensuredCalendarId) {
-        try {
-          ensuredCalendarId = await ensureSubscriptionsCalendar({ interactive })
-          setSettings({
-            ...settingsRef.current,
-            calendarSubscriptionsCalendarId: ensuredCalendarId,
-          })
-        } catch {
-          // If ensuring the dedicated calendar fails, fall back to whatever events have (handled below).
-          ensuredCalendarId = settingsRef.current.calendarSubscriptionsCalendarId ?? null
-        }
-      }
-
-      const list = subscriptionsRef.current
-      const updated = list.slice()
-      let ok = 0
-      let fail = 0
-      let firstError: string | null = null
-
-      for (let idx = 0; idx < list.length; idx++) {
-        const s = list[idx]
-        try {
-          const rawCur = (s.currency || 'USD').toUpperCase()
-          const shownCurrency = displayMode === 'convertToBase' ? baseCurrency : rawCur
-          const shownAmount = displayMode === 'convertToBase' ? convertCurrencySync(s.price, rawCur, baseCurrency) : s.price
-
-          const detailsLines = [
-            `${t('subscriptions.detailsAmount') ?? 'Importe'}: ${formatCurrency(shownAmount, shownCurrency)}`,
-            `${t('subscriptions.detailsPeriod') ?? 'Periodo'}: ${s.period}`,
-          ]
-          const cat = String(s.category || '').trim()
-          if (cat) detailsLines.push(`${t('subscriptions.filterCategory') ?? 'Categoría'}: ${cat}`)
-
-          const next = nextRenewalDate(s.startDate, s.period, new Date())
-          const startYmd = formatDateYMDLocal(next)
-
-          const reminderMethod: 'popup' | 'email' = s.reminder?.enabled
-            ? (s.reminder?.method === 'email' ? 'email' : 'popup')
-            : (settingsRef.current.calendarReminderMethod === 'email' ? 'email' : 'popup')
-
-          const reminderMinutes = (() => {
-            const useCustom = Boolean(s.reminder?.enabled)
-            const days = useCustom
-              ? Math.max(0, Math.trunc(Number(s.reminder?.daysBefore ?? 1)))
-              : Math.max(0, Math.trunc(Number(settingsRef.current.calendarReminderDaysBefore ?? 1)))
-            return days * 24 * 60
-          })()
-
-          // Use the dedicated calendar if available, otherwise fall back to the subscription's calendar or primary.
-          const targetCalendarId = ensuredCalendarId ?? (s.calendar?.calendarId ?? 'primary')
-
-          const existingEventId = s.calendar?.eventId
-          const existingCalendarId = s.calendar?.calendarId
-          const shouldMigrate = Boolean(existingEventId && existingCalendarId && existingCalendarId !== targetCalendarId)
-          if (shouldMigrate) {
-            try {
-              await deleteCalendarEvent({ calendarId: existingCalendarId, eventId: existingEventId!, interactive })
-            } catch {
-              // best-effort
-            }
-          }
-
-          const upsert = async (calendarId: string, eventId?: string) => {
-            return await upsertRecurringAllDayEvent({
-              calendarId,
-              eventId,
-              summary: `${s.name} · ${t('subscriptions.renewal') ?? 'Renovación'}`,
-              description: detailsLines.join('\n'),
-              startDateYmd: startYmd,
-              period: s.period,
-              reminderMinutes,
-              reminderMethod,
-              interactive,
-            })
-          }
-
-          let link: Awaited<ReturnType<typeof upsertRecurringAllDayEvent>>
-            try {
-            link = await upsert(targetCalendarId, shouldMigrate ? undefined : s.calendar?.eventId)
-          } catch (e) {
-            const status = (e && typeof e === 'object' && typeof (e as any).status === 'number') ? (e as any).status : undefined
-            // Bubble up auth errors so UI can prompt the user.
-            if (status === 401 || status === 403) throw e
-
-            // For 404 and other non-auth errors, attempt to recreate the event in the ensured calendar,
-            // falling back to primary if that fails.
-            try {
-              const ensured = await ensureSubscriptionsCalendar({ interactive })
-              ensuredCalendarId = ensured
-              setSettings({
-                ...settingsRef.current,
-                calendarSubscriptionsCalendarId: ensured,
-              })
-              link = await upsert(ensured, undefined)
-            } catch (err2) {
-              try {
-                link = await upsert('primary', undefined)
-              } catch (err3) {
-                throw e
-              }
-            }
-          }
-
-          updated[idx] = {
-            ...s,
-            calendar: {
-              ...link,
-              lastError: undefined,
-            },
-          }
-          ok += 1
-        } catch (e) {
-          const msg = e instanceof Error ? e.message : String(e)
-          if (!firstError) firstError = msg
-          fail += 1
-          updated[idx] = {
-            ...s,
-            calendar: {
-              ...(s.calendar ?? { calendarId: 'primary' }),
-              lastError: msg,
-              syncedAt: s.calendar?.syncedAt,
-            },
-          }
-        }
-
-        setSyncProgress({ ok, fail, total: list.length })
-      }
-
-      setSubscriptions(updated)
-      const baseMsg = t('subscriptions.syncAllDone', { ok, fail }) ?? `Sync: ${ok} ok, ${fail} fail`
-      if (fail > 0) {
-        const errorText = firstError ? `${baseMsg} (${firstError})` : baseMsg
-        // If it looks like an OAuth error, suggest checking Settings
-        const helpText = firstError?.toLowerCase().includes('oauth') || firstError?.toLowerCase().includes('client id')
-          ? `. ${t('calendar.syncOAuthHint') ?? 'Check Settings → Google Setup for configuration help.'}`
-          : ''
-        toast.error(errorText + helpText)
-      } else {
-        toast.success(baseMsg)
-      }
-    } finally {
-      setSyncBusy(false)
-      // keep progress visible briefly
-      window.setTimeout(() => setSyncProgress(null), 2000)
-      try {
-        if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
-          chrome.runtime.sendMessage({ type: 'RELOAD_CALENDAR' })
-        }
-      } catch {}
-    }
+    const { ok, fail, firstError } = await syncAll(true)
+    const summary = t('subscriptions.syncAllDone', { ok, fail }) ?? `Sync: ${ok} ok, ${fail} fail`
+    if (fail > 0) toast.error(formatUserError(t, firstError ?? '', summary))
+    else toast.success(summary)
   }
 
   const href = 'https://calendar.google.com/calendar/u/0/r'
@@ -382,7 +169,7 @@ export function Calendar() {
               <button
                 type="button"
                 className={`inline-flex h-9 w-9 items-center justify-center rounded-md bg-indigo-600 text-white hover:bg-indigo-500 disabled:opacity-60`}
-                onClick={() => void syncAll(true)}
+                onClick={() => void handleSyncAll()}
                 disabled={syncBusy}
                 title={state.subscriptions.length === 0 ? (t('calendar.emptyHint') ?? 'Añade suscripciones para ver tu agenda.') : undefined}
                 aria-label={t('subscriptions.syncAll') ?? 'Sync all'}
